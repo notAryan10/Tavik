@@ -1623,6 +1623,93 @@ fn supervise_container_process(
     );
 }
 
+/// Bind-mounts `path` onto itself and remounts it read-only. A path the
+/// container does not have is skipped, as in runc.
+#[cfg(target_os = "linux")]
+fn make_path_readonly(path: &str) -> std::result::Result<(), String> {
+    use std::ffi::CString;
+    let c_path = CString::new(path).map_err(|_| format!("Invalid read-only path {:?}", path))?;
+    unsafe {
+        if libc::mount(
+            c_path.as_ptr(),
+            c_path.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND | libc::MS_REC,
+            std::ptr::null(),
+        ) != 0
+        {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(());
+            }
+            return Err(format!("Failed to bind {} for read-only: {}", path, err));
+        }
+        if libc::mount(
+            std::ptr::null(),
+            c_path.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND
+                | libc::MS_REMOUNT
+                | libc::MS_RDONLY
+                | libc::MS_NOSUID
+                | libc::MS_NODEV
+                | libc::MS_NOEXEC,
+            std::ptr::null(),
+        ) != 0
+        {
+            return Err(format!(
+                "Failed to remount {} read-only: {}",
+                path,
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Hides `path`: a file is covered with /dev/null, a directory with an empty
+/// read-only tmpfs. A path the container does not have is skipped, as in runc.
+#[cfg(target_os = "linux")]
+fn mask_path(path: &str, dev_null_fd: i32) -> std::result::Result<(), String> {
+    use std::ffi::CString;
+    let c_path = CString::new(path).map_err(|_| format!("Invalid masked path {:?}", path))?;
+    let null_src = CString::new(format!("/proc/self/fd/{}", dev_null_fd)).unwrap();
+    unsafe {
+        if libc::mount(
+            null_src.as_ptr(),
+            c_path.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        ) == 0
+        {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::ENOENT) => return Ok(()),
+            Some(libc::ENOTDIR) => {}
+            _ => return Err(format!("Failed to mask {}: {}", path, err)),
+        }
+        let tmpfs = CString::new("tmpfs").unwrap();
+        if libc::mount(
+            tmpfs.as_ptr(),
+            c_path.as_ptr(),
+            tmpfs.as_ptr(),
+            libc::MS_RDONLY,
+            std::ptr::null(),
+        ) != 0
+        {
+            return Err(format!(
+                "Failed to mask directory {}: {}",
+                path,
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn run_container_init_child(
     spec: &Spec,
@@ -1853,6 +1940,20 @@ fn run_container_init_child(
         }
     }
 
+    // Hold the host /dev/null open across pivot_root: masked files are covered
+    // with it, and the container rootfs may not have a /dev/null of its own.
+    let dev_null = CString::new("/dev/null").unwrap();
+    let dev_null_fd = unsafe { libc::open(dev_null.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if dev_null_fd < 0 {
+        write_ready_error_and_exit(
+            safe_ready_fd,
+            &format!(
+                "Failed to open /dev/null: {}",
+                std::io::Error::last_os_error()
+            ),
+        );
+    }
+
     // pivot_root
     let old_root_rel = ".pivot_root";
     let old_root_path = rootfs_path.join(old_root_rel);
@@ -1894,6 +1995,24 @@ fn run_container_init_child(
             );
         }
         let _ = libc::rmdir(old_root_unmount.as_ptr());
+    }
+
+    // Paths resolve inside the new root from here on, so a symlink in the
+    // image cannot point a mount at the host.
+    if let Some(linux) = &spec.linux {
+        for path in &linux.readonly_paths {
+            if let Err(e) = make_path_readonly(path) {
+                write_ready_error_and_exit(safe_ready_fd, &e);
+            }
+        }
+        for path in &linux.masked_paths {
+            if let Err(e) = mask_path(path, dev_null_fd) {
+                write_ready_error_and_exit(safe_ready_fd, &e);
+            }
+        }
+    }
+    unsafe {
+        libc::close(dev_null_fd);
     }
 
     let proc = match &spec.process {

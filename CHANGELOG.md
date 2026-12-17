@@ -5,6 +5,12 @@ All notable changes to TAVIK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- `tavikr` now applies the OCI `linux.maskedPaths` and `linux.readonlyPaths` settings, and `tavikr spec` writes the same default lists as runc. `/proc/kcore`, `/proc/keys` and similar files are hidden; `/proc/sys`, `/proc/sysrq-trigger`, `/proc/bus`, `/proc/fs` and `/proc/irq` are read-only. Before this, the container saw a fully writable `/proc`.
+- Masked and read-only paths must be absolute and free of `..`; other values are rejected when the bundle is loaded.
+
 ## [0.2.0] - 2026-11-07
 
 ### Added

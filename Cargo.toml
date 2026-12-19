@@ -19,9 +19,7 @@ version = "0.1.0"
 edition = "2021"
 authors = ["TAVIK Maintainers"]
 license = "Apache-2.0"
-homepage = "https://github.com/aryanverma/tavik"
 repository = "https://github.com/aryanverma/tavik"
-readme = "README.md"
 
 [workspace.dependencies]
 tavik-common = { path = "crates/tavik-common" }
@@ -30,7 +28,6 @@ tavik-daemon = { path = "crates/tavik-daemon" }
 tavik-runtime = { path = "crates/tavik-runtime" }
 tavik-cgroups = { path = "crates/tavik-cgroups" }
 tavik-security = { path = "crates/tavik-security" }
-tavik-registry = { path = "crates/tavik-registry" }
 tavik-store = { path = "crates/tavik-store" }
 tavik-image = { path = "crates/tavik-image" }
 

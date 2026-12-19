@@ -1356,13 +1356,13 @@ fn test_runtime_path_resolution_variants() {
         };
         fs::copy(busybox_path, bin_dir.join("busybox")).unwrap();
 
-        // 1. In-rootfs symlink: /usr/bin/my_sh -> /bin/busybox
+        // 1. In-rootfs symlink: /usr/bin/sh -> /bin/busybox (valid BusyBox applet)
         #[cfg(unix)]
-        std::os::unix::fs::symlink("/bin/busybox", usr_bin.join("my_sh")).unwrap();
+        std::os::unix::fs::symlink("/bin/busybox", usr_bin.join("sh")).unwrap();
 
-        // 2. Custom tool in custom_tools: custom_echo -> /bin/busybox
+        // 2. Custom tool in custom_tools: sh -> /bin/busybox (only sh in PATH for case A)
         #[cfg(unix)]
-        std::os::unix::fs::symlink("/bin/busybox", custom_bin.join("custom_echo")).unwrap();
+        std::os::unix::fs::symlink("/bin/busybox", custom_bin.join("sh")).unwrap();
 
         // 3. Malicious symlink targeting path outside rootfs
         #[cfg(unix)]
@@ -1371,14 +1371,32 @@ fn test_runtime_path_resolution_variants() {
 
         let executor = ContainerExecutor::new(state_dir).unwrap();
 
-        // A. Bare executable resolved along multiple PATH entries
+        let wait_stopped = |id: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let state = executor.load_state(id).unwrap();
+                if state.status == ContainerStatus::Stopped {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Container '{}' did not reach Stopped state in time (last status: {:?})",
+                    id,
+                    state.status
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // A. Bare executable resolved along multiple PATH entries (/custom_tools/sh)
+        let bare_marker = tmp_dir.join("bare.out");
         let mut spec_bare = Spec::default_linux();
         if let Some(proc) = &mut spec_bare.process {
             proc.env = vec!["PATH=/nonexistent:/custom_tools:/bin".to_string()];
             proc.args = vec![
-                "custom_echo".to_string(),
-                "echo".to_string(),
-                "bare_ok".to_string(),
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo bare_ok > /tmp/bare.out".to_string(),
             ];
         }
         fs::write(
@@ -1391,15 +1409,25 @@ fn test_runtime_path_resolution_variants() {
         let res_bare = executor.start("test-path-bare");
         assert!(
             res_bare.is_ok(),
-            "Bare executable in PATH should start successfully"
+            "Bare executable in PATH should start successfully: {:?}",
+            res_bare.err()
         );
+        wait_stopped("test-path-bare");
+        let bare_out = fs::read_to_string(&bare_marker)
+            .expect("Bare PATH executable did not execute and create /tmp/bare.out");
+        assert_eq!(bare_out.trim(), "bare_ok");
         let _ = executor.delete("test-path-bare", true);
 
-        // B. Symlinked executable inside rootfs
+        // B. Symlinked executable inside rootfs (/usr/bin/sh -> /bin/busybox)
+        let sym_marker = tmp_dir.join("sym.out");
         let mut spec_sym = Spec::default_linux();
         if let Some(proc) = &mut spec_sym.process {
             proc.env = vec!["PATH=/usr/bin".to_string()];
-            proc.args = vec!["my_sh".to_string(), "true".to_string()];
+            proc.args = vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo sym_ok > /tmp/sym.out".to_string(),
+            ];
         }
         fs::write(
             bundle_dir.join("config.json"),
@@ -1411,15 +1439,26 @@ fn test_runtime_path_resolution_variants() {
         let res_sym = executor.start("test-path-sym");
         assert!(
             res_sym.is_ok(),
-            "Symlinked executable inside rootfs should start successfully"
+            "Symlinked executable inside rootfs should start successfully: {:?}",
+            res_sym.err()
         );
+        wait_stopped("test-path-sym");
+        let sym_out = fs::read_to_string(&sym_marker)
+            .expect("Symlinked executable did not execute and create /tmp/sym.out");
+        assert_eq!(sym_out.trim(), "sym_ok");
         let _ = executor.delete("test-path-sym", true);
 
         // C. Relative executable path ("./bin/busybox")
+        let rel_marker = tmp_dir.join("rel.out");
         let mut spec_rel = Spec::default_linux();
         if let Some(proc) = &mut spec_rel.process {
             proc.cwd = "/".to_string();
-            proc.args = vec!["./bin/busybox".to_string(), "true".to_string()];
+            proc.args = vec![
+                "./bin/busybox".to_string(),
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo rel_ok > /tmp/rel.out".to_string(),
+            ];
         }
         fs::write(
             bundle_dir.join("config.json"),
@@ -1431,8 +1470,13 @@ fn test_runtime_path_resolution_variants() {
         let res_rel = executor.start("test-path-rel");
         assert!(
             res_rel.is_ok(),
-            "Relative executable path should start successfully"
+            "Relative executable path should start successfully: {:?}",
+            res_rel.err()
         );
+        wait_stopped("test-path-rel");
+        let rel_out = fs::read_to_string(&rel_marker)
+            .expect("Relative executable did not execute and create /tmp/rel.out");
+        assert_eq!(rel_out.trim(), "rel_ok");
         let _ = executor.delete("test-path-rel", true);
 
         // D. Missing executable fails startup

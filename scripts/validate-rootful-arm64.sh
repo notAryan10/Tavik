@@ -40,9 +40,9 @@ fi
 
 CARGO_BIN="$(command -v cargo)"
 RUSTC_BIN="$(command -v rustc)"
-CARGO_HOME_VAL="${CARGO_HOME:-${HOME}/.cargo}"
+CARGO_HOME_VAL="${CARGO_HOME:-${LOG_DIR}/cargo}"
 RUSTUP_HOME_VAL="${RUSTUP_HOME:-${HOME}/.rustup}"
-TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+TARGET_DIR="${CARGO_TARGET_DIR:-${LOG_DIR}/target}"
 
 COMMIT_SHA="$(git rev-parse HEAD)"
 COMMIT_SHORT="$(git rev-parse --short HEAD)"
@@ -54,7 +54,7 @@ else
 fi
 
 TIMESTAMP="$(date -u +%Y%m%d-%H%M%SZ)"
-mkdir -p "$LOG_DIR"
+mkdir -p "$LOG_DIR" "$CARGO_HOME_VAL" "$TARGET_DIR"
 LOG_FILE="${LOG_DIR}/rootful-arm64-${COMMIT_SHORT}-${TIMESTAMP}.log"
 
 FINAL_STATUS="FAIL"
@@ -105,6 +105,7 @@ echo "Timestamp (UTC): ${TIMESTAMP}"
 echo "Repository:      ${REPO_ROOT}"
 echo "Commit:          ${COMMIT_SHA} (${BRANCH_NAME}, ${WORKTREE_STATE})"
 echo "Target dir:      ${TARGET_DIR}"
+echo "Cargo home:      ${CARGO_HOME_VAL}"
 echo "Log file:        ${LOG_FILE}"
 echo "OS:              $(grep '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"' || uname -s)"
 echo "Kernel:          $(uname -s -r -m)"

@@ -2,6 +2,7 @@ pub mod executor;
 pub mod init;
 pub mod process_identity;
 pub mod spec;
+pub mod userns;
 
 pub use executor::ContainerExecutor;
 #[cfg(feature = "test-hooks")]

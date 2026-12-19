@@ -1,0 +1,392 @@
+#[cfg(target_os = "linux")]
+mod linux_rootless_tests {
+    use std::fs;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+    use tavik_runtime::spec::{
+        Linux, LinuxIdMapping, LinuxNamespace, LinuxNamespaceType, Process, Root, User,
+    };
+    use tavik_runtime::{ContainerExecutor, ContainerStatus, Spec};
+    use tempfile::tempdir;
+
+    fn copy_busybox_rootfs(bundle_dir: &Path) -> std::path::PathBuf {
+        let rootfs = bundle_dir.join("rootfs");
+        let bin_dir = rootfs.join("bin");
+        let dev_dir = rootfs.join("dev");
+        let tmp_dir = rootfs.join("tmp");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&dev_dir).unwrap();
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let _ = fs::File::create(dev_dir.join("null"));
+
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dev_dir.join("null"), fs::Permissions::from_mode(0o666));
+        let _ = fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o777));
+
+        let busybox_path = if Path::new("/usr/bin/busybox").exists() {
+            "/usr/bin/busybox"
+        } else {
+            "/bin/busybox"
+        };
+        let dst = bin_dir.join("busybox");
+        fs::copy(busybox_path, &dst).unwrap();
+        let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
+        rootfs
+    }
+
+    fn base_rootless_spec(
+        uid_mappings: Vec<LinuxIdMapping>,
+        gid_mappings: Vec<LinuxIdMapping>,
+        user: User,
+        args: Vec<String>,
+    ) -> Spec {
+        Spec {
+            oci_version: tavik_runtime::spec::OCI_SPEC_VERSION.to_string(),
+            process: Some(Process {
+                terminal: false,
+                user,
+                args,
+                env: vec!["PATH=/bin".to_string()],
+                cwd: "/".to_string(),
+                capabilities: None,
+                no_new_privileges: true,
+            }),
+            root: Some(Root {
+                path: "rootfs".to_string(),
+                readonly: false,
+            }),
+            hostname: Some("tavik-rootless".to_string()),
+            mounts: vec![],
+            linux: Some(Linux {
+                namespaces: vec![
+                    LinuxNamespace {
+                        ns_type: LinuxNamespaceType::User,
+                        path: None,
+                    },
+                    LinuxNamespace {
+                        ns_type: LinuxNamespaceType::Pid,
+                        path: None,
+                    },
+                    LinuxNamespace {
+                        ns_type: LinuxNamespaceType::Mount,
+                        path: None,
+                    },
+                    LinuxNamespace {
+                        ns_type: LinuxNamespaceType::Ipc,
+                        path: None,
+                    },
+                    LinuxNamespace {
+                        ns_type: LinuxNamespaceType::Uts,
+                        path: None,
+                    },
+                    LinuxNamespace {
+                        ns_type: LinuxNamespaceType::Network,
+                        path: None,
+                    },
+                ],
+                uid_mappings,
+                gid_mappings,
+                cgroups_path: None,
+                resources: None,
+                seccomp: None,
+            }),
+            annotations: std::collections::HashMap::new(),
+        }
+    }
+
+    fn wait_stopped(executor: &ContainerExecutor, id: &str) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let state = executor.load_state(id).unwrap();
+            if state.status == ContainerStatus::Stopped {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Container '{}' did not reach Stopped state (last: {:?})",
+                id,
+                state.status
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn current_username(uid: u32) -> Option<String> {
+        let pw = unsafe { libc::getpwuid(uid as libc::uid_t) };
+        if pw.is_null() {
+            return None;
+        }
+        let name_ptr = unsafe { (*pw).pw_name };
+        if name_ptr.is_null() {
+            return None;
+        }
+        unsafe { std::ffi::CStr::from_ptr(name_ptr) }
+            .to_str()
+            .ok()
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn test_rootless_single_id_mapping_lifecycle() {
+        let euid = unsafe { libc::geteuid() };
+        let egid = unsafe { libc::getegid() };
+        if euid == 0 {
+            eprintln!("Skipping unprivileged rootless single-ID test (running as root)");
+            return;
+        }
+
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let bundle_dir = temp.path().join("bundle");
+        let rootfs = copy_busybox_rootfs(&bundle_dir);
+
+        let spec = base_rootless_spec(
+            vec![LinuxIdMapping {
+                container_id: 0,
+                host_id: euid,
+                size: 1,
+            }],
+            vec![LinuxIdMapping {
+                container_id: 0,
+                host_id: egid,
+                size: 1,
+            }],
+            User {
+                uid: 0,
+                gid: 0,
+                additional_gids: vec![],
+            },
+            vec![
+                "/bin/busybox".to_string(),
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo pid=$$ uid=$(/bin/busybox id -u) gid=$(/bin/busybox id -g) host=$(/bin/busybox hostname) > /tmp/out; /bin/busybox cat /proc/self/uid_map > /tmp/uid_map; /bin/busybox cat /proc/self/setgroups > /tmp/setgroups".to_string(),
+            ],
+        );
+        fs::write(
+            bundle_dir.join("config.json"),
+            serde_json::to_string_pretty(&spec).unwrap(),
+        )
+        .unwrap();
+
+        let executor = ContainerExecutor::new(state_dir.clone()).unwrap();
+        let id = "rootless-single-01";
+        let created = executor.create(id, &bundle_dir).unwrap();
+        assert_eq!(created.status, ContainerStatus::Created);
+
+        executor.start(id).unwrap();
+        wait_stopped(&executor, id);
+
+        let out = fs::read_to_string(rootfs.join("tmp/out")).unwrap();
+        assert_eq!(out.trim(), "pid=1 uid=0 gid=0 host=tavik-rootless");
+
+        let uid_map = fs::read_to_string(rootfs.join("tmp/uid_map")).unwrap();
+        let fields: Vec<&str> = uid_map.split_whitespace().collect();
+        assert_eq!(fields, vec!["0", &euid.to_string(), "1"]);
+
+        let setgroups = fs::read_to_string(rootfs.join("tmp/setgroups")).unwrap();
+        assert_eq!(setgroups.trim(), "deny");
+
+        executor.delete(id, false).unwrap();
+        assert!(!state_dir.join(id).exists());
+    }
+
+    #[test]
+    fn test_rootless_single_id_rejects_additional_gids() {
+        let euid = unsafe { libc::geteuid() };
+        let egid = unsafe { libc::getegid() };
+        if euid == 0 {
+            eprintln!("Skipping unprivileged setgroups-denied test (running as root)");
+            return;
+        }
+
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let bundle_dir = temp.path().join("bundle");
+        let _rootfs = copy_busybox_rootfs(&bundle_dir);
+
+        let spec = base_rootless_spec(
+            vec![LinuxIdMapping {
+                container_id: 0,
+                host_id: euid,
+                size: 1,
+            }],
+            vec![LinuxIdMapping {
+                container_id: 0,
+                host_id: egid,
+                size: 1,
+            }],
+            User {
+                uid: 0,
+                gid: 0,
+                additional_gids: vec![0],
+            },
+            vec!["/bin/busybox".to_string(), "true".to_string()],
+        );
+        fs::write(
+            bundle_dir.join("config.json"),
+            serde_json::to_string_pretty(&spec).unwrap(),
+        )
+        .unwrap();
+
+        let executor = ContainerExecutor::new(state_dir.clone()).unwrap();
+        let id = "rootless-setgroups-deny-01";
+        executor.create(id, &bundle_dir).unwrap();
+        let err = executor.start(id).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("setgroups"),
+            "Expected setgroups error, got: {}",
+            msg
+        );
+
+        executor.delete(id, true).unwrap();
+        assert!(!state_dir.join(id).exists());
+    }
+
+    #[test]
+    fn test_rootless_multi_range_subid_mapping() {
+        let euid = unsafe { libc::geteuid() };
+        let egid = unsafe { libc::getegid() };
+        if euid == 0 {
+            eprintln!("Skipping unprivileged subuid/subgid test (running as root)");
+            return;
+        }
+        let Ok(subuid) = fs::read_to_string("/etc/subuid") else {
+            eprintln!("Skipping subuid/subgid test (/etc/subuid missing)");
+            return;
+        };
+        let Ok(subgid) = fs::read_to_string("/etc/subgid") else {
+            eprintln!("Skipping subuid/subgid test (/etc/subgid missing)");
+            return;
+        };
+        let username = current_username(euid);
+        let u_ranges =
+            tavik_runtime::userns::parse_subid_ranges(&subuid, username.as_deref(), euid);
+        let g_ranges =
+            tavik_runtime::userns::parse_subid_ranges(&subgid, username.as_deref(), egid);
+        let (Some(u_range), Some(g_range)) = (u_ranges.first(), g_ranges.first()) else {
+            eprintln!("Skipping subuid/subgid test (no subordinate ID ranges for current user)");
+            return;
+        };
+        if u_range.count < 2001 || g_range.count < 2001 {
+            eprintln!("Skipping subuid/subgid test (subordinate range too small)");
+            return;
+        }
+
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let bundle_dir = temp.path().join("bundle");
+        let rootfs = copy_busybox_rootfs(&bundle_dir);
+
+        let spec = base_rootless_spec(
+            vec![
+                LinuxIdMapping {
+                    container_id: 0,
+                    host_id: euid,
+                    size: 1,
+                },
+                LinuxIdMapping {
+                    container_id: 1,
+                    host_id: u_range.start,
+                    size: u_range.count,
+                },
+            ],
+            vec![
+                LinuxIdMapping {
+                    container_id: 0,
+                    host_id: egid,
+                    size: 1,
+                },
+                LinuxIdMapping {
+                    container_id: 1,
+                    host_id: g_range.start,
+                    size: g_range.count,
+                },
+            ],
+            User {
+                uid: 1000,
+                gid: 1000,
+                additional_gids: vec![2000],
+            },
+            vec![
+                "/bin/busybox".to_string(),
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo pid=$$ uid=$(/bin/busybox id -u) gid=$(/bin/busybox id -g) groups=$(/bin/busybox id -G) > /tmp/out; /bin/busybox cat /proc/self/uid_map > /tmp/uid_map".to_string(),
+            ],
+        );
+        fs::write(
+            bundle_dir.join("config.json"),
+            serde_json::to_string_pretty(&spec).unwrap(),
+        )
+        .unwrap();
+
+        let executor = ContainerExecutor::new(state_dir.clone()).unwrap();
+        let id = "rootless-subid-01";
+        executor.create(id, &bundle_dir).unwrap();
+        executor.start(id).unwrap();
+        wait_stopped(&executor, id);
+
+        let out = fs::read_to_string(rootfs.join("tmp/out")).unwrap();
+        assert!(
+            out.trim().contains("pid=1 uid=1000 gid=1000"),
+            "Unexpected output: {}",
+            out
+        );
+        assert!(
+            out.contains("2000"),
+            "Expected supplementary gid 2000 in output: {}",
+            out
+        );
+
+        let uid_map = fs::read_to_string(rootfs.join("tmp/uid_map")).unwrap();
+        let lines: Vec<Vec<&str>> = uid_map
+            .lines()
+            .map(|l| l.split_whitespace().collect())
+            .collect();
+        assert_eq!(lines.len(), 2, "Expected 2 uid_map entries: {}", uid_map);
+        assert_eq!(lines[0], vec!["0", &euid.to_string(), "1"]);
+        assert_eq!(
+            lines[1],
+            vec!["1", &u_range.start.to_string(), &u_range.count.to_string()]
+        );
+
+        executor.delete(id, false).unwrap();
+        assert!(!state_dir.join(id).exists());
+    }
+
+    #[test]
+    fn test_rootless_empty_mappings_fail_closed() {
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let bundle_dir = temp.path().join("bundle");
+        let _rootfs = copy_busybox_rootfs(&bundle_dir);
+
+        let spec = base_rootless_spec(
+            vec![],
+            vec![],
+            User {
+                uid: 0,
+                gid: 0,
+                additional_gids: vec![],
+            },
+            vec!["/bin/busybox".to_string(), "true".to_string()],
+        );
+        fs::write(
+            bundle_dir.join("config.json"),
+            serde_json::to_string_pretty(&spec).unwrap(),
+        )
+        .unwrap();
+
+        let executor = ContainerExecutor::new(state_dir.clone()).unwrap();
+        let id = "rootless-empty-map-01";
+        let err = executor.create(id, &bundle_dir).unwrap_err();
+        assert!(
+            err.to_string().contains("uidMappings"),
+            "Unexpected error: {}",
+            err
+        );
+        let _ = executor.delete(id, true);
+    }
+}

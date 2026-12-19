@@ -308,6 +308,7 @@ impl ContainerExecutor {
 
         // Validate OCI configuration
         let spec = Spec::load_from_bundle(bundle_dir)?;
+        crate::userns::validate_userns_config(&spec)?;
         let canonical_bundle = bundle_dir
             .canonicalize()
             .unwrap_or_else(|_| bundle_dir.to_path_buf());

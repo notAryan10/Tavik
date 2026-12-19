@@ -444,6 +444,8 @@ pub fn run_init_trampoline(state_dir: &Path, id: &str) -> Result<()> {
     })?;
     let state: ContainerState = serde_json::from_str(&state_json)?;
     let spec = Spec::load_from_bundle(&state.bundle)?;
+    crate::userns::validate_userns_config(&spec)?;
+    let use_userns = crate::userns::has_user_namespace(&spec);
 
     // 1. Prepare start FIFO for future start signal
     if start_fifo_path.exists() {
@@ -727,11 +729,34 @@ pub fn run_init_trampoline(state_dir: &Path, id: &str) -> Result<()> {
         None
     };
 
-    // 7. Unshare PID namespace
+    // 7. Unshare PID namespace (rootful path). In userns mode, CLONE_NEWUSER | CLONE_NEWPID
+    // are passed atomically to clone() below while the supervisor stays in the host userns
+    // so it can write /proc/<child>/uid_map and gid_map (or invoke newuidmap/newgidmap).
     let simulate_unshare_fail = container_dir.join(".simulate_unshare_fail").exists();
-    if simulate_unshare_fail || unsafe { libc::unshare(libc::CLONE_NEWPID) } != 0 {
+    if simulate_unshare_fail || (!use_userns && unsafe { libc::unshare(libc::CLONE_NEWPID) } != 0) {
         let msg = format!(
             "Failed to unshare PID namespace in supervisor: {}",
+            std::io::Error::last_os_error()
+        );
+        let mut full_msg = msg;
+        if let Some(mut guard) = cgroup_guard {
+            if let Err(cleanup_err) = guard.cleanup(&container_dir) {
+                full_msg = format!("{}; furthermore, {}", full_msg, cleanup_err);
+            }
+        }
+        let _ = unsafe { libc::write(trampoline_pipe[1], full_msg.as_ptr() as _, full_msg.len()) };
+        unsafe {
+            libc::close(control_listener_fd);
+            let _ = fs::remove_file(&control_sock_path);
+            libc::_exit(1);
+        };
+    }
+
+    // 7b. Prepare userns ID-mapping ack pipe when user namespace is requested
+    let mut userns_ack_pipe = [-1i32; 2];
+    if use_userns && unsafe { libc::pipe(userns_ack_pipe.as_mut_ptr()) } != 0 {
+        let msg = format!(
+            "Failed to create userns ack pipe: {}",
             std::io::Error::last_os_error()
         );
         let mut full_msg = msg;
@@ -769,16 +794,29 @@ pub fn run_init_trampoline(state_dir: &Path, id: &str) -> Result<()> {
         };
     }
 
-    // 9. Fork container init process (this child is PID 1 in the new PID namespace!)
+    // 9. Fork (or clone with CLONE_NEWUSER | CLONE_NEWPID) container init process (PID 1 in new PID ns)
     let simulate_child_setup_fail = container_dir.join(".simulate_child_setup_fail").exists();
     let child_pid = if simulate_child_setup_fail {
         -1
+    } else if use_userns {
+        let clone_flags =
+            (libc::SIGCHLD | libc::CLONE_NEWUSER | libc::CLONE_NEWPID) as libc::c_long;
+        unsafe {
+            libc::syscall(
+                libc::SYS_clone,
+                clone_flags,
+                0 as libc::c_long,
+                0 as libc::c_long,
+                0 as libc::c_long,
+                0 as libc::c_long,
+            ) as libc::pid_t
+        }
     } else {
         unsafe { libc::fork() }
     };
     if child_pid < 0 {
         let msg = format!(
-            "Failed to fork container init child: {}",
+            "Failed to spawn container init child: {}",
             std::io::Error::last_os_error()
         );
         let mut full_msg = msg;
@@ -789,6 +827,12 @@ pub fn run_init_trampoline(state_dir: &Path, id: &str) -> Result<()> {
         }
         let _ = unsafe { libc::write(trampoline_pipe[1], full_msg.as_ptr() as _, full_msg.len()) };
         unsafe {
+            if userns_ack_pipe[0] >= 0 {
+                libc::close(userns_ack_pipe[0]);
+            }
+            if userns_ack_pipe[1] >= 0 {
+                libc::close(userns_ack_pipe[1]);
+            }
             libc::close(control_listener_fd);
             let _ = fs::remove_file(&control_sock_path);
             libc::_exit(1);
@@ -801,13 +845,34 @@ pub fn run_init_trampoline(state_dir: &Path, id: &str) -> Result<()> {
             libc::close(control_listener_fd);
             libc::close(trampoline_pipe[1]);
             libc::close(ready_pipe[0]);
+            if userns_ack_pipe[1] >= 0 {
+                libc::close(userns_ack_pipe[1]);
+            }
         }
+        let setgroups_denied = if use_userns {
+            let mut ack = [0u8; 1];
+            let n =
+                unsafe { libc::read(userns_ack_pipe[0], ack.as_mut_ptr() as *mut libc::c_void, 1) };
+            unsafe {
+                libc::close(userns_ack_pipe[0]);
+            }
+            if n != 1 || (ack[0] != b'd' && ack[0] != b'a') {
+                write_ready_error_and_exit(
+                    ready_pipe[1],
+                    "Supervisor failed to apply user namespace ID mappings",
+                );
+            }
+            ack[0] == b'd'
+        } else {
+            false
+        };
         run_container_init_child(
             &spec,
             &state.bundle,
             ready_pipe[1],
             &start_fifo_path,
             &exec_fifo_path,
+            setgroups_denied,
         );
         unsafe { libc::_exit(1) };
     }
@@ -815,6 +880,9 @@ pub fn run_init_trampoline(state_dir: &Path, id: &str) -> Result<()> {
     // --- SUPERVISOR PROCESS CONTINUATION ---
     unsafe {
         libc::close(ready_pipe[1]);
+        if userns_ack_pipe[0] >= 0 {
+            libc::close(userns_ack_pipe[0]);
+        }
     }
 
     // Acquire pidfd immediately while supervisor is guaranteed to own the child
@@ -879,6 +947,9 @@ pub fn run_init_trampoline(state_dir: &Path, id: &str) -> Result<()> {
             std::io::Error::last_os_error()
         );
         unsafe {
+            if userns_ack_pipe[1] >= 0 {
+                libc::close(userns_ack_pipe[1]);
+            }
             libc::kill(child_pid, libc::SIGKILL);
             let mut status = 0;
             libc::waitpid(child_pid, &mut status, 0);
@@ -894,6 +965,72 @@ pub fn run_init_trampoline(state_dir: &Path, id: &str) -> Result<()> {
         }
         let _ = unsafe { libc::write(trampoline_pipe[1], full_msg.as_ptr() as _, full_msg.len()) };
         unsafe { libc::_exit(1) };
+    }
+
+    // 9b. Apply user namespace UID/GID mappings before releasing the child
+    if use_userns {
+        let linux = spec.linux.as_ref().expect("validated above");
+        match crate::userns::apply_id_mappings(
+            child_pid as u32,
+            &linux.uid_mappings,
+            &linux.gid_mappings,
+        ) {
+            Ok(res) => {
+                let ack = if res.setgroups_denied { b"d" } else { b"a" };
+                let written = unsafe {
+                    libc::write(userns_ack_pipe[1], ack.as_ptr() as *const libc::c_void, 1)
+                };
+                unsafe {
+                    libc::close(userns_ack_pipe[1]);
+                }
+                if written != 1 {
+                    let msg =
+                        "Failed to notify child after applying userns ID mappings".to_string();
+                    unsafe {
+                        libc::kill(child_pid, libc::SIGKILL);
+                        let mut status = 0;
+                        libc::waitpid(child_pid, &mut status, 0);
+                        libc::close(child_pidfd);
+                        libc::close(control_listener_fd);
+                        let _ = fs::remove_file(&control_sock_path);
+                    }
+                    let _ = fs::remove_file(container_dir.join("container.identity"));
+                    let mut full_msg = msg;
+                    if let Some(mut guard) = cgroup_guard {
+                        if let Err(cleanup_err) = guard.cleanup(&container_dir) {
+                            full_msg = format!("{}; furthermore, {}", full_msg, cleanup_err);
+                        }
+                    }
+                    let _ = unsafe {
+                        libc::write(trampoline_pipe[1], full_msg.as_ptr() as _, full_msg.len())
+                    };
+                    unsafe { libc::_exit(1) };
+                }
+            }
+            Err(e) => {
+                let msg = format!("Failed to apply user namespace ID mappings: {}", e);
+                unsafe {
+                    libc::close(userns_ack_pipe[1]);
+                    libc::kill(child_pid, libc::SIGKILL);
+                    let mut status = 0;
+                    libc::waitpid(child_pid, &mut status, 0);
+                    libc::close(child_pidfd);
+                    libc::close(control_listener_fd);
+                    let _ = fs::remove_file(&control_sock_path);
+                }
+                let _ = fs::remove_file(container_dir.join("container.identity"));
+                let mut full_msg = msg;
+                if let Some(mut guard) = cgroup_guard {
+                    if let Err(cleanup_err) = guard.cleanup(&container_dir) {
+                        full_msg = format!("{}; furthermore, {}", full_msg, cleanup_err);
+                    }
+                }
+                let _ = unsafe {
+                    libc::write(trampoline_pipe[1], full_msg.as_ptr() as _, full_msg.len())
+                };
+                unsafe { libc::_exit(1) };
+            }
+        }
     }
 
     // 10. Enroll child PID into cgroups v2 container group (FAIL-CLOSED)
@@ -1630,6 +1767,7 @@ fn run_container_init_child(
     ready_pipe_write_fd: i32,
     start_fifo_path: &Path,
     exec_fifo_path: &Path,
+    setgroups_denied: bool,
 ) {
     use std::ffi::CString;
 
@@ -1959,25 +2097,35 @@ fn run_container_init_child(
         }
     }
 
-    // Set container supplementary groups (must exactly match additional_gids; empty clears inherited groups)
+    // Set container supplementary groups (must exactly match additional_gids; empty clears inherited groups).
+    // When unprivileged single-ID gid_map forced /proc/<pid>/setgroups = "deny", the kernel rejects setgroups(2)
+    // with EPERM, so we skip clearing when no supplementary groups were requested and fail closed otherwise.
     let gids: Vec<libc::gid_t> = proc
         .user
         .additional_gids
         .iter()
         .map(|&g| g as libc::gid_t)
         .collect();
-    let setgroups_res = unsafe {
-        if gids.is_empty() {
-            libc::setgroups(0, std::ptr::null())
-        } else {
-            libc::setgroups(gids.len(), gids.as_ptr())
+    if setgroups_denied {
+        if !gids.is_empty() {
+            write_exec_error_and_exit(
+                "Cannot set supplementary groups (additionalGids) when /proc/<pid>/setgroups is denied; install uidmap (newuidmap/newgidmap) and configure multi-range gidMappings",
+            );
         }
-    };
-    if setgroups_res != 0 {
-        write_exec_error_and_exit(&format!(
-            "Failed to set supplementary groups: {}",
-            std::io::Error::last_os_error()
-        ));
+    } else {
+        let setgroups_res = unsafe {
+            if gids.is_empty() {
+                libc::setgroups(0, std::ptr::null())
+            } else {
+                libc::setgroups(gids.len(), gids.as_ptr())
+            }
+        };
+        if setgroups_res != 0 {
+            write_exec_error_and_exit(&format!(
+                "Failed to set supplementary groups: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
     }
 
     // Unconditionally establish primary GID and UID (never rely on inherited launcher credentials)

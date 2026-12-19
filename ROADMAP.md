@@ -27,18 +27,23 @@
 - [x] Daemon RPC integration for OCI container lifecycle management (`tavik container ...`).
 - [x] Empirical Linux ARM64 integration testing verifying PID 1, procfs, and filesystem isolation.
 
-## Phase 3: Resource Governance & Security Controls
-- [ ] cgroups v2 resource controllers (cpu, memory, pids, io).
-- [ ] Linux capabilities bounding, effective, and inheritable sets.
-- [ ] Seccomp BPF syscall filtering with default deny/allow profiles.
-- [ ] Rootless container execution and subuid/subgid mapping.
-- [ ] Read-only rootfs and `no-new-privileges` flag enforcement.
+## Phase 3: Resource Governance & Security Controls (In Progress — Rootless Next)
+- [x] cgroups v2 resource controllers (`cpu`, `memory`, `pids`) and atomic `cgroup.kill` with `pidfd` fallback (`tavik-cgroups`).
+- [x] Linux capabilities bounding, effective, inheritable, and ambient sets with dynamic `cap_last_cap` validation (`tavik-security`).
+- [x] Seccomp BPF syscall compiler and kernel installer for `aarch64` and `x86_64` (`tavik-security`).
+- [x] `PR_SET_NO_NEW_PRIVS` enforcement and UID/GID/supplementary-group privilege transitions.
+- [x] Race-free `pidfd` lifecycle supervision, durable cgroup ownership markers, and failure/recovery handling.
+- [ ] Rootless container execution (user namespaces, UID/GID mappings, subuid/subgid, delegated cgroups v2, rootless mounts/filesystem).
+- [ ] Rootless lifecycle, recovery, and isolation tests on Linux ARM64.
+- [ ] Read-only rootfs and full OCI `maskedPaths`/`readonlyPaths` hardening on `main`.
 
-## Phase 4: Image & Storage Engine
-- [ ] OCI Image Specification v1.1 compliance (manifests, configs, indexes).
-- [ ] OCI Distribution Specification v1.1 client (pull, push, auth).
-- [ ] Content-Addressable Storage (CAS) for layers and blobs.
-- [ ] Tar layer unpacker with path-traversal prevention.
+## Phase 4: Image & Storage Engine (In Progress)
+- [x] OCI Image Specification v1.1 config parsing, UID/GID/volume resolution (`tavik-image`).
+- [x] OCI Distribution Specification v1.1 pull client with bearer/basic auth, manifests/indexes, and streaming downloads (`tavik-registry`).
+- [x] Content-Addressable Storage (CAS) with SHA-256 verification, deduplication, and metadata locking (`tavik-store`).
+- [x] Tar layer unpacker (raw/gzip/zstd) with whiteouts, opaque whiteouts, and descriptor-relative path-traversal prevention (`tavik-image`).
+- [x] End-to-end `ImageService` bundle assembly and container execution (`tavik-core`).
+- [ ] CLI commands for pulling and running images (`tavik pull`, `tavik run`).
 - [ ] OverlayFS copy-on-write snapshot driver with layer deduplication.
 - [ ] Storage garbage collection and disk quota accounting.
 

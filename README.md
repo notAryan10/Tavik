@@ -126,15 +126,17 @@ TAVIK follows a modular Rust workspace architecture.
 |---|---|
 | `tavik-cli` | Command-line interface |
 | `tavik-daemon` | Background service and IPC |
-| `tavik-core` | Lifecycle management and orchestration |
-| `tavik-runtime` | OCI runtime and Linux isolation |
-| `tavik-image` | OCI image and registry operations |
-| `tavik-storage` | Content-addressable storage and snapshots |
-| `tavik-builder` | Incremental image building |
-| `tavik-network` | Container networking |
-| `tavik-security` | Runtime security controls |
-| `tavik-observability` | Metrics, logging, and diagnostics |
+| `tavik-core` | Lifecycle management, supervision, and `ImageService` |
+| `tavik-runtime` | OCI runtime (`tavikr`) and Linux isolation |
+| `tavik-cgroups` | cgroups v2 resource limits and cleanup |
+| `tavik-security` | Linux capabilities, `no_new_privs`, and seccomp BPF |
+| `tavik-registry` | OCI Distribution registry pull client |
+| `tavik-store` | Content-addressable storage (CAS) and metadata |
+| `tavik-image` | OCI image config, layer unpacking, and rootfs assembly |
 | `tavik-common` | Shared types, errors, and protocols |
+| `tavik-builder` | Incremental image building (planned) |
+| `tavik-network` | Container networking (planned) |
+| `tavik-observability` | Metrics, logging, and diagnostics (planned) |
 
 Some components are planned and will be introduced as their implementation milestones begin.
 
@@ -230,9 +232,9 @@ Development is organized into incremental phases.
 |---|---|---|
 | Phase 0 | Research and architecture | Complete |
 | Phase 1 | Foundation engine | Complete |
-| Phase 2 | OCI container runtime | Next |
-| Phase 3 | Security and resource management | Planned |
-| Phase 4 | Image and storage engine | Planned |
+| Phase 2 | OCI container runtime (`tavikr`) | Complete (rootful) |
+| Phase 3 | Security, cgroups v2, and rootless execution | In progress (rootless next) |
+| Phase 4 | Image, registry, and storage engine | In progress (pull/CAS/unpack complete; OverlayFS & CLI next) |
 | Phase 5 | Incremental build engine | Planned |
 | Phase 6 | Networking | Planned |
 | Phase 7 | Advanced performance | Planned |
@@ -240,24 +242,20 @@ Development is organized into incremental phases.
 
 ### What currently works?
 
-The completed foundation includes:
+Implemented and verified on Linux ARM64 (rootful validation):
 
-- Rust workspace.
-- CLI application.
-- Background daemon.
-- Unix domain socket communication.
-- Length-delimited JSON-RPC protocol.
-- Persistent state storage.
-- Process supervision.
-- Process log capture.
-- Signal escalation.
-- Daemon recovery and lifecycle handling.
-- System capability detection.
-- Integration testing.
+- Rust workspace across 10 crates (`tavik-common`, `tavik-core`, `tavik-daemon`, `tavik-cli`, `tavik-runtime`, `tavik-cgroups`, `tavik-security`, `tavik-registry`, `tavik-store`, `tavik-image`).
+- CLI (`tavik`) with foundation commands (`version`, `ping`, `shutdown`, `info`, `daemon`, `ps`, `inspect`, `stop`, `run-task`) and OCI container lifecycle commands (`container <create|start|state|kill|rm|spec>`).
+- Daemon (`tavikd`) over Unix domain sockets with length-delimited JSON-RPC framing, atomic persistent state, process supervision, and boot-time PID reconciliation.
+- Rootful OCI container runtime (`tavikr`) with dedicated single-threaded `init` trampoline, PID/mount/UTS/IPC/net namespaces, `pivot_root`, `/proc` mount, `close_range`, FIFO `create`→`start` sync, `pidfd` supervision/termination, durable cgroup ownership, and stale-socket/failure recovery.
+- cgroups v2 manager (`cpu`, `memory`, `pids`, `cgroup.kill` with `pidfd` fallback).
+- Linux capabilities (dynamic `cap_last_cap`), `PR_SET_NO_NEW_PRIVS`, and seccomp BPF compilation/installation (`aarch64` / `x86_64`).
+- OCI registry pull client (tested live against Docker Hub `alpine`), SHA-256 CAS store, gzip/zstd/raw tar layer unpacker with whiteout & path-traversal protection, UID/GID/group resolution, and `ImageService` end-to-end bundle execution.
+- 297 workspace tests passing on Linux ARM64 (including 43 rootful tests via `scripts/validate-rootful-arm64.sh`).
 
-The current implementation provides process supervision, not yet full container isolation.
+**Not yet implemented:** rootless container execution (user namespaces, subuid/subgid, delegated cgroups v2), `tavik pull`/`tavik run` CLI wiring, OverlayFS snapshotter, networking, and image builds.
 
-**Actual OCI container execution is the next development milestone.**
+**Next milestone:** Phase 3 closure — rootless container execution.
 
 ---
 
@@ -302,6 +300,14 @@ cargo build --workspace
 ```bash
 cargo test --workspace
 ```
+
+### Run the rootful Linux ARM64 validation suite
+
+```bash
+./scripts/validate-rootful-arm64.sh
+```
+
+This checks Linux ARM64 prerequisites (`cgroup2fs`, `cpu`/`memory`/`pids` controllers, PID namespaces, `busybox`), builds `tavikr`, passes `TAVIKR_PATH` explicitly (required for Cargo 1.100+'s build directory layout), runs the full rootful workspace suite plus the ignored `tavik-runtime` test, and writes a timestamped log with the commit SHA and final result.
 
 ### Check formatting
 
@@ -351,24 +357,21 @@ tavik/
 │   ├── tavik-daemon/
 │   ├── tavik-cli/
 │   ├── tavik-runtime/
-│   ├── tavik-image/
-│   ├── tavik-storage/
-│   ├── tavik-network/
-│   ├── tavik-builder/
+│   ├── tavik-cgroups/
 │   ├── tavik-security/
-│   └── tavik-observability/
+│   ├── tavik-registry/
+│   ├── tavik-store/
+│   └── tavik-image/
+│
+├── scripts/
+│   └── validate-rootful-arm64.sh
 │
 ├── docs/
 │   ├── architecture/
-│   ├── development/
-│   ├── specifications/
-│   └── benchmarks/
+│   └── development/
 │
 └── tests/
-    ├── integration/
-    ├── compatibility/
-    ├── security/
-    └── performance/
+    └── integration/
 ```
 
 The workspace will grow as additional subsystems are implemented.

@@ -1105,12 +1105,13 @@ impl ContainerExecutor {
 
                 let owns_cgroup = self.has_cgroup_ownership(id, &final_state);
                 if owns_cgroup {
-                    let cgroup_mgr = tavik_cgroups::CgroupManager::new().map_err(|e| {
-                        TavikError::Execution(format!(
-                            "Failed to initialize cgroup manager during deletion of '{}': {}",
-                            id, e
-                        ))
-                    })?;
+                    let cgroup_mgr = crate::init::load_cgroup_manager_for_container(&container_dir)
+                        .map_err(|e| {
+                            TavikError::Execution(format!(
+                                "Failed to initialize cgroup manager during deletion of '{}': {}",
+                                id, e
+                            ))
+                        })?;
 
                     cgroup_mgr.destroy_container_cgroup(id).map_err(|e| {
                         TavikError::Execution(format!(
@@ -1119,7 +1120,8 @@ impl ContainerExecutor {
                         ))
                     })?;
 
-                    // After cgroup is successfully destroyed, remove cgroup.owner marker
+                    // After cgroup is successfully destroyed, remove cgroup markers
+                    let _ = fs::remove_file(container_dir.join("cgroup.parent"));
                     let owner_path = container_dir.join("cgroup.owner");
                     if owner_path.exists() {
                         fs::remove_file(&owner_path).map_err(|e| {

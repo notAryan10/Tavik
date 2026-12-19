@@ -584,7 +584,8 @@ pub fn run_init_trampoline(state_dir: &Path, id: &str) -> Result<()> {
     // 6. Initialize cgroups v2 resource limits with fail-closed RAII cleanup guard
     let cgroup_guard = if let Some(linux) = &spec.linux {
         if linux.resources.is_some() {
-            let mgr = match tavik_cgroups::CgroupManager::new() {
+            let mgr = match tavik_cgroups::CgroupManager::for_process(linux.cgroups_path.as_deref())
+            {
                 Ok(m) => m,
                 Err(e) => {
                     let msg = format!("Failed to initialize cgroups v2 manager: {}", e);
@@ -606,11 +607,28 @@ pub fn run_init_trampoline(state_dir: &Path, id: &str) -> Result<()> {
                     libc::_exit(1);
                 };
             }
-            // Persist cgroup ownership intent BEFORE creating the cgroup
+            // Persist cgroup ownership intent and resolved parent path BEFORE creating the cgroup
             let cgroup_owner_file = container_dir.join("cgroup.owner");
+            let cgroup_parent_file = container_dir.join("cgroup.parent");
             if let Err(e) = fs::write(&cgroup_owner_file, b"1\n") {
                 let msg = format!(
                     "Failed to record cgroup ownership intent for container '{}': {}",
+                    id, e
+                );
+                let _ = unsafe { libc::write(trampoline_pipe[1], msg.as_ptr() as _, msg.len()) };
+                unsafe {
+                    libc::close(control_listener_fd);
+                    let _ = fs::remove_file(&control_sock_path);
+                    libc::_exit(1);
+                };
+            }
+            if let Err(e) = fs::write(
+                &cgroup_parent_file,
+                mgr.parent_path().to_string_lossy().as_bytes(),
+            ) {
+                let _ = fs::remove_file(&cgroup_owner_file);
+                let msg = format!(
+                    "Failed to record cgroup parent path for container '{}': {}",
                     id, e
                 );
                 let _ = unsafe { libc::write(trampoline_pipe[1], msg.as_ptr() as _, msg.len()) };
@@ -1415,10 +1433,11 @@ pub fn run_supervisor_finalization(
             return Err("Simulated cgroup destruction failure".to_string());
         }
 
-        let mgr = tavik_cgroups::CgroupManager::new()
+        let mgr = load_cgroup_manager_for_container(container_dir)
             .map_err(|e| format!("Failed to initialize cgroup manager: {}", e))?;
         mgr.destroy_container_cgroup(id)
             .map_err(|e| format!("Failed to destroy cgroup for container '{}': {}", id, e))?;
+        let _ = fs::remove_file(container_dir.join("cgroup.parent"));
         let owner_path = container_dir.join("cgroup.owner");
         if owner_path.exists() {
             if let Err(e) = fs::remove_file(&owner_path) {
@@ -1482,6 +1501,27 @@ pub fn run_supervisor_finalization(
     }
 
     Ok(())
+}
+
+pub fn load_cgroup_manager_for_container(
+    container_dir: &Path,
+) -> Result<tavik_cgroups::CgroupManager> {
+    let parent_file = container_dir.join("cgroup.parent");
+    if parent_file.exists() {
+        let raw = std::fs::read_to_string(&parent_file).map_err(|e| {
+            TavikError::Io(format!(
+                "Failed to read cgroup parent file {:?}: {}",
+                parent_file, e
+            ))
+        })?;
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return tavik_cgroups::CgroupManager::from_parent_path(std::path::PathBuf::from(
+                trimmed,
+            ));
+        }
+    }
+    tavik_cgroups::CgroupManager::new()
 }
 
 #[cfg(target_os = "linux")]

@@ -389,4 +389,101 @@ mod linux_rootless_tests {
         );
         let _ = executor.delete(id, true);
     }
+
+    #[test]
+    fn test_rootless_delegated_cgroup_v2_limits() {
+        let euid = unsafe { libc::geteuid() };
+        let egid = unsafe { libc::getegid() };
+        if euid == 0 {
+            eprintln!("Skipping rootless delegated cgroup v2 test (running as root)");
+            return;
+        }
+        let Ok(mgr) = tavik_cgroups::CgroupManager::for_process(None) else {
+            eprintln!(
+                "Skipping rootless delegated cgroup v2 test (no delegated writable cgroup scope; run inside `systemd-run --user --scope -p Delegate=yes ...`)"
+            );
+            return;
+        };
+
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let bundle_dir = temp.path().join("bundle");
+        let rootfs = copy_busybox_rootfs(&bundle_dir);
+
+        let mut spec = base_rootless_spec(
+            vec![LinuxIdMapping {
+                container_id: 0,
+                host_id: euid,
+                size: 1,
+            }],
+            vec![LinuxIdMapping {
+                container_id: 0,
+                host_id: egid,
+                size: 1,
+            }],
+            User {
+                uid: 0,
+                gid: 0,
+                additional_gids: vec![],
+            },
+            vec![
+                "/bin/busybox".to_string(),
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo ok > /tmp/cg.out; /bin/busybox sleep 0.2".to_string(),
+            ],
+        );
+        spec.linux.as_mut().unwrap().resources = Some(tavik_cgroups::CgroupResources {
+            cpu: None,
+            memory: Some(tavik_cgroups::MemoryResources {
+                limit: Some(64 * 1024 * 1024),
+                high: None,
+                swap: None,
+            }),
+            pids: Some(tavik_cgroups::PidResources { limit: Some(16) }),
+        });
+        fs::write(
+            bundle_dir.join("config.json"),
+            serde_json::to_string_pretty(&spec).unwrap(),
+        )
+        .unwrap();
+
+        let executor = ContainerExecutor::new(state_dir.clone()).unwrap();
+        let id = "rootless-cgroup-01";
+        let created = executor.create(id, &bundle_dir).unwrap();
+        assert_eq!(created.status, ContainerStatus::Created);
+
+        let parent_file = state_dir.join(id).join("cgroup.parent");
+        let persisted_parent = fs::read_to_string(&parent_file)
+            .expect("Expected cgroup.parent marker for rootless container");
+        let expected_parent = mgr.parent_path().to_string_lossy().to_string();
+        assert_eq!(persisted_parent.trim(), expected_parent);
+
+        let container_cg = mgr.container_cgroup_dir(id).unwrap();
+        assert_eq!(
+            fs::read_to_string(container_cg.join("memory.max"))
+                .unwrap()
+                .trim(),
+            "67108864"
+        );
+        assert_eq!(
+            fs::read_to_string(container_cg.join("pids.max"))
+                .unwrap()
+                .trim(),
+            "16"
+        );
+
+        executor.start(id).unwrap();
+        wait_stopped(&executor, id);
+
+        let out = fs::read_to_string(rootfs.join("tmp/cg.out")).unwrap();
+        assert_eq!(out.trim(), "ok");
+
+        executor.delete(id, false).unwrap();
+        assert!(
+            !container_cg.exists(),
+            "Delegated cgroup dir should be removed on delete"
+        );
+        assert!(!state_dir.join(id).exists());
+    }
 }

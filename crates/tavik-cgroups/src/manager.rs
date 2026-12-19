@@ -232,6 +232,58 @@ impl CgroupManager {
         )
     }
 
+    /// Constructs a CgroupManager from an explicit parent cgroup directory (e.g. persisted in `cgroup.parent`).
+    pub fn from_parent_path(parent_path: PathBuf) -> Result<Self> {
+        let cgroup_root = parent_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .ok_or_else(|| {
+                TavikError::Config(format!(
+                    "Invalid cgroup parent path {:?}: missing parent directory",
+                    parent_path
+                ))
+            })?;
+        Self::with_paths(cgroup_root, parent_path)
+    }
+
+    /// Constructs a CgroupManager appropriate for the current process privilege level and optional
+    /// OCI `linux.cgroupsPath`.
+    pub fn for_process(cgroups_path: Option<&str>) -> Result<Self> {
+        if let Some(raw) = cgroups_path {
+            let (root, parent) =
+                validate_explicit_cgroups_path(Path::new(DEFAULT_CGROUP_ROOT), raw)?;
+            return Self::with_paths(root, parent);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            if unsafe { libc::geteuid() } == 0 {
+                return Self::new();
+            }
+            let self_cgroup = fs::read_to_string("/proc/self/cgroup").map_err(|e| {
+                TavikError::Unsupported(format!(
+                    "Rootless cgroups v2 failed to read /proc/self/cgroup: {}",
+                    e
+                ))
+            })?;
+            let rel = parse_unified_cgroup_path(&self_cgroup).ok_or_else(|| {
+                TavikError::Unsupported(
+                    "Rootless cgroups v2 requires a unified cgroup v2 entry ('0::/...') in /proc/self/cgroup"
+                        .to_string(),
+                )
+            })?;
+            let base = Path::new(DEFAULT_CGROUP_ROOT);
+            let cur_dir = base.join(&rel);
+            let (root, parent) = select_delegated_cgroup_paths(base, &cur_dir)?;
+            Self::with_paths(root, parent)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::new()
+        }
+    }
+
     /// Constructs a CgroupManager with customized root and parent paths.
     pub fn with_paths(cgroup_root: PathBuf, parent_path: PathBuf) -> Result<Self> {
         Self::with_sys_ops(cgroup_root, parent_path, Arc::new(DefaultCgroupSysOps))
@@ -365,6 +417,15 @@ impl CgroupManager {
             let payload = to_enable.join(" ");
             debug!("Enabling controllers in {:?}: {}", subtree_path, payload);
             if let Err(e) = fs::write(&subtree_path, &payload) {
+                if unsafe { libc::geteuid() } != 0
+                    && dir == self.cgroup_root
+                    && e.raw_os_error() == Some(libc::EBUSY)
+                {
+                    return Err(TavikError::Unsupported(format!(
+                        "Cannot enable cgroup v2 controllers ({}) in {:?}: directory has internal processes (EBUSY). Move the caller into a leaf sub-cgroup or pass an empty delegated linux.cgroupsPath.",
+                        payload, subtree_path
+                    )));
+                }
                 warn!("Failed to write {:?} to {:?}: {}", payload, subtree_path, e);
             }
         }
@@ -707,5 +768,132 @@ impl CgroupManager {
                 value, path, e
             ))
         })
+    }
+}
+
+/// Parses the unified cgroup v2 relative path (without leading `/`) from `/proc/self/cgroup`.
+pub fn parse_unified_cgroup_path(content: &str) -> Option<PathBuf> {
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("0::") {
+            let trimmed = rest.trim().trim_start_matches('/');
+            if trimmed.is_empty() {
+                return Some(PathBuf::new());
+            }
+            let rel = PathBuf::from(trimmed);
+            if rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return None;
+            }
+            return Some(rel);
+        }
+    }
+    None
+}
+
+/// Validates an explicit OCI `linux.cgroupsPath` and returns `(cgroup_root, parent_path)`.
+pub fn validate_explicit_cgroups_path(base_root: &Path, raw: &str) -> Result<(PathBuf, PathBuf)> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
+        return Err(TavikError::Config(format!(
+            "Invalid linux.cgroupsPath '{}'",
+            raw
+        )));
+    }
+    let rel_str = raw.trim_start_matches('/');
+    if rel_str.is_empty() {
+        return Err(TavikError::Config(
+            "linux.cgroupsPath cannot be the host root cgroup '/'".to_string(),
+        ));
+    }
+    let rel = Path::new(rel_str);
+    if rel
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(TavikError::Config(format!(
+            "Invalid linux.cgroupsPath '{}': path traversal not permitted",
+            raw
+        )));
+    }
+    let parent = base_root.join(rel);
+    let root = parent
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .ok_or_else(|| TavikError::Config(format!("Invalid linux.cgroupsPath '{}'", raw)))?;
+    Ok((root, parent))
+}
+
+#[cfg(target_os = "linux")]
+fn is_dir_writable_by_user(dir: &Path) -> bool {
+    use std::ffi::CString;
+    let Ok(c_path) = CString::new(dir.to_string_lossy().as_bytes()) else {
+        return false;
+    };
+    dir.is_dir() && unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
+#[cfg(target_os = "linux")]
+fn select_delegated_cgroup_paths(base_root: &Path, cur_dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    // Prefer parent when the current process sits inside a leaf sub-cgroup whose parent
+    // is writable and already delegates controllers via subtree_control.
+    if cur_dir != base_root {
+        if let Some(parent_dir) = cur_dir.parent() {
+            if parent_dir != base_root && is_dir_writable_by_user(parent_dir) {
+                let subtree = fs::read_to_string(parent_dir.join("cgroup.subtree_control"))
+                    .unwrap_or_default();
+                if !subtree.trim().is_empty() {
+                    return Ok((
+                        parent_dir.to_path_buf(),
+                        parent_dir.join(DEFAULT_TAVIK_PARENT),
+                    ));
+                }
+            }
+        }
+    }
+
+    if cur_dir != base_root && is_dir_writable_by_user(cur_dir) {
+        return Ok((cur_dir.to_path_buf(), cur_dir.join(DEFAULT_TAVIK_PARENT)));
+    }
+
+    Err(TavikError::Unsupported(format!(
+        "Rootless cgroups v2 requires a delegated writable cgroup directory (current {:?} is not writable). Run inside `systemd-run --user --scope -p Delegate=yes ...` or omit linux.resources.",
+        cur_dir
+    )))
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_unified_cgroup_path() {
+        let content = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/tavik.scope\n";
+        assert_eq!(
+            parse_unified_cgroup_path(content),
+            Some(PathBuf::from(
+                "user.slice/user-1000.slice/user@1000.service/app.slice/tavik.scope"
+            ))
+        );
+        assert_eq!(parse_unified_cgroup_path("1:name=systemd:/foo\n"), None);
+        assert_eq!(parse_unified_cgroup_path("0::/foo/../bar\n"), None);
+        assert_eq!(parse_unified_cgroup_path("0::/\n"), Some(PathBuf::new()));
+    }
+
+    #[test]
+    fn test_validate_explicit_cgroups_path() {
+        let base = Path::new("/sys/fs/cgroup");
+        let (root, parent) =
+            validate_explicit_cgroups_path(base, "/user.slice/tavik-parent").unwrap();
+        assert_eq!(root, PathBuf::from("/sys/fs/cgroup/user.slice"));
+        assert_eq!(
+            parent,
+            PathBuf::from("/sys/fs/cgroup/user.slice/tavik-parent")
+        );
+
+        assert!(validate_explicit_cgroups_path(base, "").is_err());
+        assert!(validate_explicit_cgroups_path(base, "/").is_err());
+        assert!(validate_explicit_cgroups_path(base, "/user.slice/../root").is_err());
     }
 }

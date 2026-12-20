@@ -35,11 +35,26 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Install BusyBox for OCI integration tests
+      - name: Install BusyBox and uidmap for OCI integration tests
         run: |
           sudo apt-get update
-          sudo apt-get install --yes busybox-static
+          sudo apt-get install --yes busybox-static uidmap
           command -v busybox
+          command -v newuidmap
+          command -v newgidmap
+
+      - name: Allow unprivileged userns for tavikr under AppArmor
+        run: |
+          if [ -d /sys/kernel/security/apparmor ] && command -v apparmor_parser >/dev/null 2>&1; then
+            printf '%s\n' \
+              'abi <abi/4.0>,' \
+              'include <tunables/global>' \
+              '' \
+              "profile tavikr ${GITHUB_WORKSPACE}/target/debug/tavikr flags=(unconfined) {" \
+              '  userns,' \
+              '}' | sudo tee /etc/apparmor.d/tavikr >/dev/null
+            sudo apparmor_parser -r /etc/apparmor.d/tavikr
+          fi
 
       - name: Verify architecture
         run: |

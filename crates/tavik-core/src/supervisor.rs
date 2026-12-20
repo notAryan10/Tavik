@@ -240,10 +240,15 @@ mod tests {
         let info = supervisor.spawn(params).await.unwrap();
         assert_eq!(info.status, ProcessStatus::Running);
 
-        // Allow child to finish
-        tokio::time::sleep(Duration::from_millis(250)).await;
-
-        let inspected = supervisor.inspect(&info.id).await.unwrap();
+        // Wait for child to finish and supervisor to reap it (bounded poll avoids fixed-sleep flakes)
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let inspected = loop {
+            let current = supervisor.inspect(&info.id).await.unwrap();
+            if current.status != ProcessStatus::Running || tokio::time::Instant::now() >= deadline {
+                break current;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
         assert_eq!(inspected.status, ProcessStatus::Exited { code: 0 });
     }
 }

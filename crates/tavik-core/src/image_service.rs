@@ -14,6 +14,8 @@ use tavik_image::unpacker::RootfsBuilder;
 use tavik_image::user::{resolve_user, ResolvedUser};
 use tavik_image::ImageError;
 use tavik_runtime::spec::{ContainerState, LinuxCapabilities, Process, Root, Spec, User};
+#[cfg(target_os = "linux")]
+use tavik_runtime::spec::{LinuxIdMapping, LinuxNamespace, LinuxNamespaceType};
 use tavik_runtime::ContainerExecutor;
 use tavik_store::{ContentStore, ImageRecord, StoreError};
 use tracing::{debug, info, warn};
@@ -347,6 +349,12 @@ impl ImageService {
         }
 
         spec.annotations = annotations;
+
+        #[cfg(target_os = "linux")]
+        if unsafe { libc::geteuid() } != 0 {
+            configure_rootless_userns(&mut spec);
+        }
+
         Ok(spec)
     }
 
@@ -397,7 +405,15 @@ impl ImageService {
         // Validate stop signal
         let _ = parse_signal(&effective.stop_signal)?;
 
-        let spec = self.build_spec(&config, &effective, &user, &volumes, &rootfs_dir)?;
+        let mut spec = self.build_spec(&config, &effective, &user, &volumes, &rootfs_dir)?;
+        spec.annotations.insert(
+            "tavik.image.config_digest".to_string(),
+            record.config_digest.clone(),
+        );
+        if let Ok(layers_json) = serde_json::to_string(&record.layer_digests) {
+            spec.annotations
+                .insert("tavik.image.layer_digests".to_string(), layers_json);
+        }
 
         let config_json_path = staging_dir.join("config.json");
         let spec_data = serde_json::to_vec_pretty(&spec).map_err(|e| {
@@ -685,6 +701,71 @@ pub fn parse_signal(sig: &str) -> Result<i32, ImageServiceError> {
     };
 
     Ok(signum)
+}
+
+#[cfg(target_os = "linux")]
+fn current_username(uid: u32) -> Option<String> {
+    let pw = unsafe { libc::getpwuid(uid as libc::uid_t) };
+    if pw.is_null() {
+        return None;
+    }
+    let name_ptr = unsafe { (*pw).pw_name };
+    if name_ptr.is_null() {
+        return None;
+    }
+    unsafe { std::ffi::CStr::from_ptr(name_ptr) }
+        .to_str()
+        .ok()
+        .map(str::to_owned)
+}
+
+#[cfg(target_os = "linux")]
+fn build_rootless_id_mappings(subid_path: &str, self_id: u32) -> Vec<LinuxIdMapping> {
+    let mut mappings = vec![LinuxIdMapping {
+        container_id: 0,
+        host_id: self_id,
+        size: 1,
+    }];
+    if let Ok(content) = fs::read_to_string(subid_path) {
+        let username = current_username(self_id);
+        let ranges =
+            tavik_runtime::userns::parse_subid_ranges(&content, username.as_deref(), self_id);
+        if let Some(first) = ranges.first() {
+            mappings.push(LinuxIdMapping {
+                container_id: 1,
+                host_id: first.start,
+                size: first.count,
+            });
+        }
+    }
+    mappings
+}
+
+#[cfg(target_os = "linux")]
+fn configure_rootless_userns(spec: &mut Spec) {
+    let euid = unsafe { libc::geteuid() };
+    let egid = unsafe { libc::getegid() };
+    if let Some(linux) = spec.linux.as_mut() {
+        if !linux
+            .namespaces
+            .iter()
+            .any(|ns| ns.ns_type == LinuxNamespaceType::User)
+        {
+            linux.namespaces.insert(
+                0,
+                LinuxNamespace {
+                    ns_type: LinuxNamespaceType::User,
+                    path: None,
+                },
+            );
+        }
+        if linux.uid_mappings.is_empty() {
+            linux.uid_mappings = build_rootless_id_mappings("/etc/subuid", euid);
+        }
+        if linux.gid_mappings.is_empty() {
+            linux.gid_mappings = build_rootless_id_mappings("/etc/subgid", egid);
+        }
+    }
 }
 
 fn default_caps() -> Vec<String> {

@@ -103,6 +103,15 @@ enum Commands {
         image: String,
     },
 
+    /// Garbage-collect unreferenced image blobs from local storage
+    Gc,
+
+    /// Fetch captured stdout/stderr logs of an OCI container
+    Logs {
+        /// Container ID
+        container_id: String,
+    },
+
     /// Pull (if needed) and run a container from an OCI image
     Run {
         /// Optional container ID / name
@@ -381,6 +390,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let client = Client::new(socket_path);
             let msg = client.image_remove(image).await?;
             println!("{}", msg);
+        }
+        Commands::Gc => {
+            let client = Client::new(socket_path);
+            let report = client.image_gc().await?;
+            println!(
+                "Removed {} unreferenced blob(s) ({} bytes reclaimed, {} kept)",
+                report.removed_blobs, report.reclaimed_bytes, report.kept_blobs
+            );
+        }
+        Commands::Logs { container_id } => {
+            let client = Client::new(socket_path);
+            let logs = client.container_logs(container_id).await?;
+            if !logs.stdout.is_empty() {
+                print!("{}", logs.stdout);
+            }
+            if !logs.stderr.is_empty() {
+                eprint!("{}", logs.stderr);
+            }
         }
         Commands::Run {
             name,

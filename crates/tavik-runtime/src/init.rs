@@ -902,6 +902,7 @@ pub fn run_init_trampoline(state_dir: &Path, id: &str) -> Result<()> {
         run_container_init_child(
             &spec,
             &state.bundle,
+            &container_dir,
             ready_pipe[1],
             &start_fifo_path,
             &exec_fifo_path,
@@ -1819,6 +1820,7 @@ fn supervise_container_process(
 fn run_container_init_child(
     spec: &Spec,
     bundle: &Path,
+    container_dir: &Path,
     ready_pipe_write_fd: i32,
     start_fifo_path: &Path,
     exec_fifo_path: &Path,
@@ -1835,6 +1837,32 @@ fn run_container_init_child(
     if safe_ready_fd != ready_pipe_write_fd {
         unsafe {
             libc::close(ready_pipe_write_fd);
+        }
+    }
+
+    // 1b. Redirect container stdout/stderr to host-side log files BEFORE pivot_root
+    // so `tavik logs <id>` captures output even for short-lived containers or after daemon restart.
+    for (target_fd, file_name) in [
+        (libc::STDOUT_FILENO, "stdout.log"),
+        (libc::STDERR_FILENO, "stderr.log"),
+    ] {
+        let log_path = container_dir.join(file_name);
+        if let Ok(c_log_path) = CString::new(log_path.to_str().unwrap_or("")) {
+            let log_fd = unsafe {
+                libc::open(
+                    c_log_path.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC,
+                    0o600,
+                )
+            };
+            if log_fd >= 0 {
+                unsafe {
+                    libc::dup2(log_fd, target_fd);
+                    if log_fd != target_fd {
+                        libc::close(log_fd);
+                    }
+                }
+            }
         }
     }
 

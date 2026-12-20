@@ -59,6 +59,9 @@ pub enum Action {
         id: String,
         force: bool,
     },
+    ContainerLogs {
+        id: String,
+    },
     ContainerRun(ContainerRunParams),
     ImagePull {
         reference: String,
@@ -67,7 +70,22 @@ pub enum Action {
     ImageRemove {
         reference: String,
     },
+    ImageGc,
     Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerLogsResponse {
+    pub id: String,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcSummary {
+    pub removed_blobs: usize,
+    pub kept_blobs: usize,
+    pub reclaimed_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

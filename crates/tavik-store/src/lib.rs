@@ -10,4 +10,4 @@ pub use error::StoreError;
 pub use image_record::ImageRecord;
 pub use lock::KeyedLock;
 pub use metadata::MetadataStore;
-pub use store::ContentStore;
+pub use store::{ContentStore, GcReport};

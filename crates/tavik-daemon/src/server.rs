@@ -5,7 +5,8 @@ use std::sync::Arc;
 use tavik_common::constants::ENGINE_VERSION;
 use tavik_common::error::{Result, TavikError};
 use tavik_common::protocol::{
-    Action, ContainerRunParams, ImageSummary, Request, Response, TavikClientCodec, TavikServerCodec,
+    Action, ContainerLogsResponse, ContainerRunParams, GcSummary, ImageSummary, Request, Response,
+    TavikClientCodec, TavikServerCodec,
 };
 use tavik_common::system::SystemInfo;
 use tavik_core::{ImageService, ProcessSupervisor, StateStore};
@@ -253,6 +254,45 @@ async fn handle_connection(
                 }
                 Err(err) => Response::err(req_id, err),
             },
+            Action::ContainerLogs { id } => match runtime.logs(&id) {
+                Ok((stdout, stderr)) => {
+                    Response::ok(req_id, &ContainerLogsResponse { id, stdout, stderr })?
+                }
+                Err(err) => Response::err(req_id, err),
+            },
+            Action::ImageGc => {
+                let mut protected = std::collections::HashSet::new();
+                if let Ok(containers) = runtime.list() {
+                    for c in containers {
+                        if let Some(d) = c.annotations.get("tavik.image.config_digest") {
+                            protected.insert(d.clone());
+                        }
+                        if let Some(raw) = c.annotations.get("tavik.image.layer_digests") {
+                            if let Ok(digests) = serde_json::from_str::<Vec<String>>(raw) {
+                                protected.extend(digests);
+                            }
+                        }
+                    }
+                }
+                match image_service
+                    .store()
+                    .gc_unreferenced_blobs(&protected)
+                    .await
+                {
+                    Ok(report) => Response::ok(
+                        req_id,
+                        &GcSummary {
+                            removed_blobs: report.removed_blobs,
+                            kept_blobs: report.kept_blobs,
+                            reclaimed_bytes: report.reclaimed_bytes,
+                        },
+                    )?,
+                    Err(e) => Response::err(
+                        req_id,
+                        TavikError::Execution(format!("Failed to run image GC: {}", e)),
+                    ),
+                }
+            }
             Action::ContainerRun(params) => {
                 match handle_container_run(state_dir, &runtime, &image_service, &registry, params)
                     .await

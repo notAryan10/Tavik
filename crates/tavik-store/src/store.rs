@@ -232,4 +232,57 @@ impl ContentStore {
             Ok(false)
         }
     }
+
+    /// Removes blobs that are neither referenced by any stored image record nor listed
+    /// in `protected_digests` (e.g. digests pinned by existing containers).
+    pub async fn gc_unreferenced_blobs(
+        &self,
+        protected_digests: &std::collections::HashSet<String>,
+    ) -> Result<GcReport, StoreError> {
+        let mut live: std::collections::HashSet<String> = protected_digests.clone();
+        for img in self.metadata.list_images().await? {
+            live.insert(img.config_digest);
+            for d in img.layer_digests {
+                live.insert(d);
+            }
+        }
+
+        let mut report = GcReport::default();
+        if !self.blobs_dir.exists() {
+            return Ok(report);
+        }
+
+        let mut entries = tokio::fs::read_dir(&self.blobs_dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(hex_name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let digest = format!("sha256:{}", hex_name);
+            if live.contains(&digest) {
+                report.kept_blobs += 1;
+                continue;
+            }
+            let _guard = self.locks.lock(&digest).await;
+            let size = entry.metadata().await.map(|m| m.len()).unwrap_or(0);
+            if path.exists() {
+                tokio::fs::remove_file(&path).await?;
+                report.removed_blobs += 1;
+                report.reclaimed_bytes += size;
+            }
+        }
+
+        Ok(report)
+    }
+}
+
+/// Summary returned by [`ContentStore::gc_unreferenced_blobs`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GcReport {
+    pub removed_blobs: usize,
+    pub kept_blobs: usize,
+    pub reclaimed_bytes: u64,
 }

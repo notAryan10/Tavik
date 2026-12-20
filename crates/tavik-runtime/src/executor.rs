@@ -133,6 +133,26 @@ impl ContainerExecutor {
         Ok(states)
     }
 
+    /// Reads captured stdout and stderr logs for a container.
+    pub fn logs(&self, id: &str) -> Result<(String, String)> {
+        let container_dir = self.container_dir(id);
+        if !container_dir.exists() {
+            return Err(TavikError::NotFound(format!(
+                "Container '{}' not found",
+                id
+            )));
+        }
+        let read_opt = |name: &str| -> Result<String> {
+            let path = container_dir.join(name);
+            if !path.exists() {
+                return Ok(String::new());
+            }
+            let bytes = fs::read(&path)?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        };
+        Ok((read_opt("stdout.log")?, read_opt("stderr.log")?))
+    }
+
     fn state_file_path(&self, id: &str) -> PathBuf {
         self.container_dir(id).join("state.json")
     }

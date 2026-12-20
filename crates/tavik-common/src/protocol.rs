@@ -27,15 +27,67 @@ pub enum Action {
     Version,
     Info,
     ProcessStart(ProcessStartParams),
-    ProcessStop { id: String, signal: Option<i32> },
+    ProcessStop {
+        id: String,
+        signal: Option<i32>,
+    },
     ProcessList,
-    ProcessInspect { id: String },
-    ContainerCreate { id: String, bundle: String },
-    ContainerStart { id: String },
-    ContainerState { id: String },
-    ContainerKill { id: String, signal: String },
-    ContainerDelete { id: String, force: bool },
+    ProcessInspect {
+        id: String,
+    },
+    ContainerCreate {
+        id: String,
+        bundle: String,
+    },
+    ContainerStart {
+        id: String,
+    },
+    ContainerStop {
+        id: String,
+        signal: Option<String>,
+        timeout_secs: Option<u64>,
+    },
+    ContainerState {
+        id: String,
+    },
+    ContainerList,
+    ContainerKill {
+        id: String,
+        signal: String,
+    },
+    ContainerDelete {
+        id: String,
+        force: bool,
+    },
+    ContainerRun(ContainerRunParams),
+    ImagePull {
+        reference: String,
+    },
+    ImageList,
+    ImageRemove {
+        reference: String,
+    },
     Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerRunParams {
+    pub id: Option<String>,
+    pub image: String,
+    pub command: Vec<String>,
+    pub env: HashMap<String, String>,
+    pub working_dir: Option<String>,
+    pub user: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageSummary {
+    pub reference: String,
+    pub manifest_digest: String,
+    pub config_digest: String,
+    pub size_bytes: u64,
+    pub layers: usize,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -4,10 +4,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tavik_common::constants::ENGINE_VERSION;
 use tavik_common::error::{Result, TavikError};
-use tavik_common::protocol::{Action, Request, Response, TavikClientCodec, TavikServerCodec};
+use tavik_common::protocol::{
+    Action, ContainerRunParams, ImageSummary, Request, Response, TavikClientCodec, TavikServerCodec,
+};
 use tavik_common::system::SystemInfo;
-use tavik_core::{ProcessSupervisor, StateStore};
+use tavik_core::{ImageService, ProcessSupervisor, StateStore};
+use tavik_image::config::ImageConfigOverrides;
+use tavik_registry::{pull_image, ImageReference, RegistryClient};
 use tavik_runtime::ContainerExecutor;
+use tavik_store::ContentStore;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
 use tokio_util::codec::Framed;
@@ -18,6 +23,8 @@ pub struct DaemonServer {
     state_dir: PathBuf,
     supervisor: Arc<ProcessSupervisor>,
     runtime: Arc<ContainerExecutor>,
+    image_service: Arc<ImageService>,
+    registry: Arc<RegistryClient>,
     shutdown_tx: broadcast::Sender<()>,
 }
 
@@ -26,6 +33,10 @@ impl DaemonServer {
         let store = StateStore::new(state_dir.clone())?;
         let supervisor = Arc::new(ProcessSupervisor::new(store));
         let runtime = Arc::new(ContainerExecutor::new(state_dir.join("runtime"))?);
+        let content_store = ContentStore::new(state_dir.join("store"))
+            .map_err(|e| TavikError::Io(format!("Failed to initialize image store: {}", e)))?;
+        let image_service = Arc::new(ImageService::new(Arc::new(content_store)));
+        let registry = Arc::new(RegistryClient::new());
         let (shutdown_tx, _) = broadcast::channel(1);
 
         Ok(Self {
@@ -33,6 +44,8 @@ impl DaemonServer {
             state_dir,
             supervisor,
             runtime,
+            image_service,
+            registry,
             shutdown_tx,
         })
     }
@@ -99,6 +112,8 @@ impl DaemonServer {
                         Ok((stream, _)) => {
                             let supervisor = self.supervisor.clone();
                             let runtime = self.runtime.clone();
+                            let image_service = self.image_service.clone();
+                            let registry = self.registry.clone();
                             let shutdown_tx = self.shutdown_tx.clone();
                             let state_dir = self.state_dir.clone();
                             let socket_path = self.socket_path.clone();
@@ -108,6 +123,8 @@ impl DaemonServer {
                                     stream,
                                     supervisor,
                                     runtime,
+                                    image_service,
+                                    registry,
                                     shutdown_tx,
                                     &state_dir,
                                     &socket_path
@@ -138,10 +155,13 @@ impl DaemonServer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     stream: UnixStream,
     supervisor: Arc<ProcessSupervisor>,
     runtime: Arc<ContainerExecutor>,
+    image_service: Arc<ImageService>,
+    registry: Arc<RegistryClient>,
     shutdown_tx: broadcast::Sender<()>,
     state_dir: &Path,
     socket_path: &Path,
@@ -191,8 +211,24 @@ async fn handle_connection(
                 Ok(state) => Response::ok(req_id, &state)?,
                 Err(err) => Response::err(req_id, err),
             },
+            Action::ContainerStop {
+                id,
+                signal,
+                timeout_secs,
+            } => {
+                let sig_num = signal.as_deref().map(parse_signal);
+                let timeout = timeout_secs.map(std::time::Duration::from_secs);
+                match runtime.stop(&id, sig_num, timeout) {
+                    Ok(state) => Response::ok(req_id, &state)?,
+                    Err(err) => Response::err(req_id, err),
+                }
+            }
             Action::ContainerState { id } => match runtime.load_state(&id) {
                 Ok(state) => Response::ok(req_id, &state)?,
+                Err(err) => Response::err(req_id, err),
+            },
+            Action::ContainerList => match runtime.list() {
+                Ok(states) => Response::ok(req_id, &states)?,
                 Err(err) => Response::err(req_id, err),
             },
             Action::ContainerKill { id, signal } => {
@@ -203,9 +239,75 @@ async fn handle_connection(
                 }
             }
             Action::ContainerDelete { id, force } => match runtime.delete(&id, force) {
-                Ok(()) => Response::ok(req_id, &format!("Container {} deleted", id))?,
+                Ok(()) => {
+                    let managed_bundle = state_dir.join("bundles").join(&id);
+                    if managed_bundle.exists() {
+                        if let Err(e) = fs::remove_dir_all(&managed_bundle) {
+                            warn!(
+                                "Failed to remove managed bundle {:?} after deleting '{}': {}",
+                                managed_bundle, id, e
+                            );
+                        }
+                    }
+                    Response::ok(req_id, &format!("Container {} deleted", id))?
+                }
                 Err(err) => Response::err(req_id, err),
             },
+            Action::ContainerRun(params) => {
+                match handle_container_run(state_dir, &runtime, &image_service, &registry, params)
+                    .await
+                {
+                    Ok(state) => Response::ok(req_id, &state)?,
+                    Err(err) => Response::err(req_id, err),
+                }
+            }
+            Action::ImagePull { reference } => {
+                match handle_image_pull(&image_service, &registry, &reference).await {
+                    Ok(summary) => Response::ok(req_id, &summary)?,
+                    Err(err) => Response::err(req_id, err),
+                }
+            }
+            Action::ImageList => match image_service.store().metadata().list_images().await {
+                Ok(records) => {
+                    let summaries: Vec<ImageSummary> = records
+                        .into_iter()
+                        .map(|r| ImageSummary {
+                            reference: r.reference,
+                            manifest_digest: r.manifest_digest,
+                            config_digest: r.config_digest,
+                            size_bytes: r.size,
+                            layers: r.layer_digests.len(),
+                            created_at: r.created_at,
+                        })
+                        .collect();
+                    Response::ok(req_id, &summaries)?
+                }
+                Err(e) => Response::err(
+                    req_id,
+                    TavikError::Execution(format!("Failed to list images: {}", e)),
+                ),
+            },
+            Action::ImageRemove { reference } => {
+                let canonical = ImageReference::parse(&reference)
+                    .map(|r| r.canonical())
+                    .unwrap_or_else(|_| reference.clone());
+                match image_service
+                    .store()
+                    .metadata()
+                    .remove_image(&canonical)
+                    .await
+                {
+                    Ok(true) => Response::ok(req_id, &format!("Image {} removed", canonical))?,
+                    Ok(false) => Response::err(
+                        req_id,
+                        TavikError::NotFound(format!("Image '{}' not found", reference)),
+                    ),
+                    Err(e) => Response::err(
+                        req_id,
+                        TavikError::Execution(format!("Failed to remove image: {}", e)),
+                    ),
+                }
+            }
             Action::Shutdown => {
                 info!("Shutdown request received via RPC");
                 let _ = shutdown_tx.send(());
@@ -217,6 +319,132 @@ async fn handle_connection(
     }
 
     Ok(())
+}
+
+fn oci_target_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        other => other,
+    }
+}
+
+async fn handle_image_pull(
+    image_service: &ImageService,
+    registry: &RegistryClient,
+    raw_ref: &str,
+) -> Result<ImageSummary> {
+    let img_ref = ImageReference::parse(raw_ref)
+        .map_err(|e| TavikError::Config(format!("Invalid image reference '{}': {}", raw_ref, e)))?;
+    let pull_res = pull_image(
+        registry,
+        image_service.store(),
+        &img_ref,
+        "linux",
+        oci_target_arch(),
+        None,
+    )
+    .await
+    .map_err(|e| TavikError::Execution(format!("Failed to pull '{}': {}", raw_ref, e)))?;
+    let r = pull_res.record;
+    Ok(ImageSummary {
+        reference: r.reference,
+        manifest_digest: r.manifest_digest,
+        config_digest: r.config_digest,
+        size_bytes: r.size,
+        layers: r.layer_digests.len(),
+        created_at: r.created_at,
+    })
+}
+
+fn validate_container_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.contains('\0')
+    {
+        return Err(TavikError::Config(format!("Invalid container ID '{}'", id)));
+    }
+    Ok(())
+}
+
+async fn handle_container_run(
+    state_dir: &Path,
+    runtime: &ContainerExecutor,
+    image_service: &ImageService,
+    registry: &RegistryClient,
+    params: ContainerRunParams,
+) -> Result<tavik_runtime::ContainerState> {
+    let id = match params.id {
+        Some(explicit) => {
+            validate_container_id(&explicit)?;
+            explicit
+        }
+        None => tavik_common::id::Id::generate(),
+    };
+
+    let lookup_ref = ImageReference::parse(&params.image)
+        .map(|r| r.canonical())
+        .unwrap_or_else(|_| params.image.clone());
+    let existing = image_service
+        .store()
+        .metadata()
+        .get_image(&lookup_ref)
+        .await
+        .map_err(|e| TavikError::Execution(format!("Failed to query image store: {}", e)))?;
+    let resolved_ref = if let Some(rec) = existing {
+        rec.reference
+    } else {
+        info!("Image '{}' not found locally; pulling...", params.image);
+        handle_image_pull(image_service, registry, &params.image)
+            .await?
+            .reference
+    };
+
+    let bundles_root = state_dir.join("bundles");
+    fs::create_dir_all(&bundles_root)?;
+    let bundle_dir = bundles_root.join(&id);
+    if bundle_dir.exists() {
+        return Err(TavikError::AlreadyExists(format!(
+            "Bundle directory for container '{}' already exists at {:?}",
+            id, bundle_dir
+        )));
+    }
+
+    let env_vec: Vec<String> = params
+        .env
+        .into_iter()
+        .map(|(k, v)| format!("{}={}", k, v))
+        .collect();
+    let overrides = ImageConfigOverrides {
+        entrypoint: None,
+        command: if params.command.is_empty() {
+            None
+        } else {
+            Some(params.command)
+        },
+        env: env_vec,
+        working_dir: params.working_dir,
+        user: params.user,
+        stop_signal: None,
+    };
+
+    match image_service
+        .create_and_run_container(runtime, &id, &resolved_ref, &bundle_dir, Some(&overrides))
+        .await
+    {
+        Ok(state) => Ok(state),
+        Err(e) => {
+            if bundle_dir.exists() {
+                let _ = fs::remove_dir_all(&bundle_dir);
+            }
+            Err(TavikError::Execution(format!(
+                "Failed to run container '{}' from image '{}': {}",
+                id, resolved_ref, e
+            )))
+        }
+    }
 }
 
 fn parse_signal(sig: &str) -> i32 {

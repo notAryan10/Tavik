@@ -2,7 +2,8 @@ use futures_util::{SinkExt, StreamExt};
 use std::path::{Path, PathBuf};
 use tavik_common::error::{Result, TavikError};
 use tavik_common::protocol::{
-    Action, ProcessInfo, ProcessStartParams, Request, Response, TavikClientCodec,
+    Action, ContainerRunParams, ImageSummary, ProcessInfo, ProcessStartParams, Request, Response,
+    TavikClientCodec,
 };
 use tavik_common::system::SystemInfo;
 use tokio::net::UnixStream;
@@ -113,6 +114,44 @@ impl Client {
         let val = self
             .send_action(Action::ContainerDelete { id, force })
             .await?;
+        serde_json::from_value(val).map_err(Into::into)
+    }
+
+    pub async fn container_stop(
+        &self,
+        id: String,
+        signal: Option<String>,
+        timeout_secs: Option<u64>,
+    ) -> Result<serde_json::Value> {
+        self.send_action(Action::ContainerStop {
+            id,
+            signal,
+            timeout_secs,
+        })
+        .await
+    }
+
+    pub async fn container_list(&self) -> Result<Vec<serde_json::Value>> {
+        let val = self.send_action(Action::ContainerList).await?;
+        serde_json::from_value(val).map_err(Into::into)
+    }
+
+    pub async fn container_run(&self, params: ContainerRunParams) -> Result<serde_json::Value> {
+        self.send_action(Action::ContainerRun(params)).await
+    }
+
+    pub async fn image_pull(&self, reference: String) -> Result<ImageSummary> {
+        let val = self.send_action(Action::ImagePull { reference }).await?;
+        serde_json::from_value(val).map_err(Into::into)
+    }
+
+    pub async fn image_list(&self) -> Result<Vec<ImageSummary>> {
+        let val = self.send_action(Action::ImageList).await?;
+        serde_json::from_value(val).map_err(Into::into)
+    }
+
+    pub async fn image_remove(&self, reference: String) -> Result<String> {
+        let val = self.send_action(Action::ImageRemove { reference }).await?;
         serde_json::from_value(val).map_err(Into::into)
     }
 

@@ -13,6 +13,9 @@ path = "src/main.rs"
 tavik-common.workspace = true
 tavik-core.workspace = true
 tavik-runtime.workspace = true
+tavik-registry = { path = "../tavik-registry" }
+tavik-store = { path = "../tavik-store" }
+tavik-image = { path = "../tavik-image" }
 tokio.workspace = true
 tokio-util.workspace = true
 futures-util.workspace = true

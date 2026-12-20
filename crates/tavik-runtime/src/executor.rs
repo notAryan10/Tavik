@@ -105,6 +105,34 @@ impl ContainerExecutor {
         self.state_dir.join(id)
     }
 
+    /// Lists all OCI containers present in `state_dir`, newest first.
+    pub fn list(&self) -> Result<Vec<ContainerState>> {
+        let mut states = Vec::new();
+        if !self.state_dir.exists() {
+            return Ok(states);
+        }
+        for entry in fs::read_dir(&self.state_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.') || name.contains(".deleting.") {
+                continue;
+            }
+            if path.join("state.json").exists() {
+                if let Ok(state) = self.load_state(&name) {
+                    states.push(state);
+                }
+            }
+        }
+        states.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        Ok(states)
+    }
+
     fn state_file_path(&self, id: &str) -> PathBuf {
         self.container_dir(id).join("state.json")
     }

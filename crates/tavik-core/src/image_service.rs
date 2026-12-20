@@ -407,6 +407,10 @@ impl ImageService {
 
         let mut spec = self.build_spec(&config, &effective, &user, &volumes, &rootfs_dir)?;
         spec.annotations.insert(
+            "tavik.image.manifest_digest".to_string(),
+            record.manifest_digest.clone(),
+        );
+        spec.annotations.insert(
             "tavik.image.config_digest".to_string(),
             record.config_digest.clone(),
         );
@@ -431,6 +435,152 @@ impl ImageService {
         info!(
             "Successfully created OCI bundle at '{}' for image '{}'",
             dest_bundle_dir.display(),
+            reference
+        );
+
+        Ok(BundleInfo {
+            bundle_dir: dest_bundle_dir.to_path_buf(),
+            rootfs_dir: dest_bundle_dir.join("rootfs"),
+            spec,
+            image_record: record,
+            image_config: config,
+            effective_config: effective,
+            resolved_user: user,
+            declared_volumes: volumes,
+            stop_signal,
+        })
+    }
+
+    /// Ensures the immutable image rootfs is unpacked once under `image_cache_dir/<manifest_hex>/rootfs`
+    /// and returns that directory path.
+    pub fn ensure_cached_image_rootfs(
+        &self,
+        record: &ImageRecord,
+        image_cache_dir: &Path,
+    ) -> Result<PathBuf, ImageServiceError> {
+        let digest_key = record
+            .manifest_digest
+            .strip_prefix("sha256:")
+            .unwrap_or(&record.manifest_digest);
+        let cache_entry = image_cache_dir.join(digest_key);
+        let cached_rootfs = cache_entry.join("rootfs");
+        if cached_rootfs.is_dir() {
+            return Ok(cached_rootfs);
+        }
+
+        fs::create_dir_all(image_cache_dir)?;
+        let staging_dir =
+            image_cache_dir.join(format!(".tmp-img-{}-{}", digest_key, uuid::Uuid::new_v4()));
+        fs::create_dir(&staging_dir)?;
+        let mut staging_guard = StagingGuard::new(staging_dir.clone());
+
+        let staging_rootfs = staging_dir.join("rootfs");
+        self.assemble_rootfs(record, &staging_rootfs)?;
+
+        match atomic_rename_noreplace(&staging_dir, &cache_entry) {
+            Ok(()) => {
+                staging_guard.disarm();
+                Ok(cached_rootfs)
+            }
+            Err(ImageServiceError::DestinationAlreadyExists(_)) if cached_rootfs.is_dir() => {
+                Ok(cached_rootfs)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Assembles an OCI bundle backed by OverlayFS: a shared immutable image lowerdir plus
+    /// per-container writable `upper/` and `work/` directories mounted inside the container's
+    /// private mount namespace.
+    pub async fn create_overlay_bundle(
+        &self,
+        reference: &str,
+        image_cache_dir: &Path,
+        dest_bundle_dir: &Path,
+        overrides: Option<&ImageConfigOverrides>,
+        verify_diff_ids: bool,
+    ) -> Result<BundleInfo, ImageServiceError> {
+        if dest_bundle_dir.exists() {
+            return Err(ImageServiceError::DestinationAlreadyExists(
+                dest_bundle_dir.to_path_buf(),
+            ));
+        }
+
+        let (record, config) = self.load_image_config(reference).await?;
+
+        if verify_diff_ids {
+            self.verify_layer_diff_ids(&record, &config)?;
+        }
+
+        let lower_rootfs = self.ensure_cached_image_rootfs(&record, image_cache_dir)?;
+
+        let parent = dest_bundle_dir.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+
+        let dest_name = dest_bundle_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("bundle");
+        let staging_dir = parent.join(format!(
+            ".tmp-bundle-{}-{}",
+            dest_name,
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir(&staging_dir)?;
+        let mut staging_guard = StagingGuard::new(staging_dir.clone());
+
+        fs::create_dir(staging_dir.join("rootfs"))?;
+        fs::create_dir(staging_dir.join("upper"))?;
+        fs::create_dir(staging_dir.join("work"))?;
+
+        let default_overrides = ImageConfigOverrides::default();
+        let effective = config.resolve(overrides.unwrap_or(&default_overrides))?;
+
+        let user = resolve_user(&lower_rootfs, effective.user.as_deref())?;
+        let volumes = config.declared_volumes()?;
+        let _ = parse_signal(&effective.stop_signal)?;
+
+        let mut spec = self.build_spec(&config, &effective, &user, &volumes, &lower_rootfs)?;
+        let upper_final = dest_bundle_dir.join("upper");
+        let work_final = dest_bundle_dir.join("work");
+        spec.annotations.insert(
+            "tavik.overlay.lowerdir".to_string(),
+            lower_rootfs.to_string_lossy().into_owned(),
+        );
+        spec.annotations.insert(
+            "tavik.overlay.upperdir".to_string(),
+            upper_final.to_string_lossy().into_owned(),
+        );
+        spec.annotations.insert(
+            "tavik.overlay.workdir".to_string(),
+            work_final.to_string_lossy().into_owned(),
+        );
+        spec.annotations.insert(
+            "tavik.image.manifest_digest".to_string(),
+            record.manifest_digest.clone(),
+        );
+        spec.annotations.insert(
+            "tavik.image.config_digest".to_string(),
+            record.config_digest.clone(),
+        );
+        if let Ok(layers_json) = serde_json::to_string(&record.layer_digests) {
+            spec.annotations
+                .insert("tavik.image.layer_digests".to_string(), layers_json);
+        }
+
+        let spec_data = serde_json::to_vec_pretty(&spec).map_err(|e| {
+            ImageServiceError::Config(format!("Failed to serialize OCI config.json: {}", e))
+        })?;
+        fs::write(staging_dir.join("config.json"), &spec_data)?;
+
+        atomic_rename_noreplace(&staging_dir, dest_bundle_dir)?;
+        staging_guard.disarm();
+
+        let stop_signal = effective.stop_signal.clone();
+        info!(
+            "Created OverlayFS OCI bundle at '{}' (lowerdir: '{}') for image '{}'",
+            dest_bundle_dir.display(),
+            lower_rootfs.display(),
             reference
         );
 

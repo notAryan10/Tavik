@@ -2013,7 +2013,8 @@ fn run_container_init_child(
         }
     }
 
-    // 6. Resolve rootfs and bind mount it to itself
+    // 6. Resolve rootfs, optionally mount OverlayFS inside the private mount namespace,
+    // and bind mount rootfs to itself for pivot_root.
     let root = match &spec.root {
         Some(r) => r,
         None => write_ready_error_and_exit(safe_ready_fd, "Spec missing rootfs definition"),
@@ -2023,6 +2024,74 @@ fn run_container_init_child(
     } else {
         bundle.join(&root.path)
     };
+
+    let lower = spec.annotations.get("tavik.overlay.lowerdir");
+    let upper = spec.annotations.get("tavik.overlay.upperdir");
+    let work = spec.annotations.get("tavik.overlay.workdir");
+    match (lower, upper, work) {
+        (Some(lower_s), Some(upper_s), Some(work_s)) => {
+            for (label, val) in [
+                ("lowerdir", lower_s),
+                ("upperdir", upper_s),
+                ("workdir", work_s),
+            ] {
+                if val.is_empty()
+                    || !Path::new(val).is_absolute()
+                    || val.contains(',')
+                    || val.contains(':')
+                    || val.contains('\0')
+                {
+                    write_ready_error_and_exit(
+                        safe_ready_fd,
+                        &format!("Invalid tavik.overlay.{} path: '{}'", label, val),
+                    );
+                }
+            }
+            let _ = fs::create_dir_all(&rootfs_path);
+            let _ = fs::create_dir_all(upper_s);
+            let _ = fs::create_dir_all(work_s);
+
+            let use_userns = crate::userns::has_user_namespace(spec);
+            let mut opts = format!("lowerdir={},upperdir={},workdir={}", lower_s, upper_s, work_s);
+            if use_userns {
+                opts.push_str(",userxattr");
+            }
+            let c_opts = match CString::new(opts.as_str()) {
+                Ok(c) => c,
+                Err(_) => write_ready_error_and_exit(safe_ready_fd, "Invalid overlayfs options"),
+            };
+            let c_overlay = CString::new("overlay").unwrap();
+            let c_target = match CString::new(rootfs_path.to_str().unwrap_or("")) {
+                Ok(c) => c,
+                Err(_) => write_ready_error_and_exit(safe_ready_fd, "Invalid rootfs path"),
+            };
+            let res = unsafe {
+                libc::mount(
+                    c_overlay.as_ptr(),
+                    c_target.as_ptr(),
+                    c_overlay.as_ptr(),
+                    0,
+                    c_opts.as_ptr() as *const libc::c_void,
+                )
+            };
+            if res != 0 {
+                write_ready_error_and_exit(
+                    safe_ready_fd,
+                    &format!(
+                        "Failed to mount overlayfs on {:?} (opts: {}): {}",
+                        rootfs_path,
+                        opts,
+                        std::io::Error::last_os_error()
+                    ),
+                );
+            }
+        }
+        (None, None, None) => {}
+        _ => write_ready_error_and_exit(
+            safe_ready_fd,
+            "Incomplete overlayfs configuration: lowerdir, upperdir, and workdir must all be specified",
+        ),
+    }
 
     let c_rootfs = match CString::new(rootfs_path.to_str().unwrap_or("")) {
         Ok(c) => c,

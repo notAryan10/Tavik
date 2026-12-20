@@ -262,14 +262,46 @@ async fn handle_connection(
             },
             Action::ImageGc => {
                 let mut protected = std::collections::HashSet::new();
+                let mut protected_manifests = std::collections::HashSet::new();
+                if let Ok(images) = image_service.store().metadata().list_images().await {
+                    for img in images {
+                        let key = img
+                            .manifest_digest
+                            .strip_prefix("sha256:")
+                            .unwrap_or(&img.manifest_digest)
+                            .to_string();
+                        protected_manifests.insert(key);
+                    }
+                }
                 if let Ok(containers) = runtime.list() {
                     for c in containers {
+                        if let Some(m) = c.annotations.get("tavik.image.manifest_digest") {
+                            let key = m.strip_prefix("sha256:").unwrap_or(m).to_string();
+                            protected_manifests.insert(key);
+                        }
                         if let Some(d) = c.annotations.get("tavik.image.config_digest") {
                             protected.insert(d.clone());
                         }
                         if let Some(raw) = c.annotations.get("tavik.image.layer_digests") {
                             if let Ok(digests) = serde_json::from_str::<Vec<String>>(raw) {
                                 protected.extend(digests);
+                            }
+                        }
+                    }
+                }
+                // Remove unused cached immutable image lowerdirs.
+                let images_cache = state_dir.join("images");
+                if let Ok(entries) = fs::read_dir(&images_cache) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if !path.is_dir() {
+                            continue;
+                        }
+                        if let Some(name) = entry.file_name().to_str() {
+                            if !name.starts_with('.') && !protected_manifests.contains(name) {
+                                if let Err(e) = fs::remove_dir_all(&path) {
+                                    warn!("Failed to remove cached image rootfs {:?}: {}", path, e);
+                                }
                             }
                         }
                     }
@@ -470,17 +502,46 @@ async fn handle_container_run(
         stop_signal: None,
     };
 
-    match image_service
-        .create_and_run_container(runtime, &id, &resolved_ref, &bundle_dir, Some(&overrides))
+    let images_cache = state_dir.join("images");
+    let bundle_info = match image_service
+        .create_overlay_bundle(
+            &resolved_ref,
+            &images_cache,
+            &bundle_dir,
+            Some(&overrides),
+            true,
+        )
         .await
     {
-        Ok(state) => Ok(state),
+        Ok(info) => info,
         Err(e) => {
             if bundle_dir.exists() {
                 let _ = fs::remove_dir_all(&bundle_dir);
             }
+            return Err(TavikError::Execution(format!(
+                "Failed to prepare OverlayFS bundle for '{}' from '{}': {}",
+                id, resolved_ref, e
+            )));
+        }
+    };
+
+    if let Err(e) = runtime.create(&id, &bundle_info.bundle_dir) {
+        let _ = fs::remove_dir_all(&bundle_dir);
+        return Err(TavikError::Execution(format!(
+            "Failed to create container '{}' from image '{}': {}",
+            id, resolved_ref, e
+        )));
+    }
+
+    match runtime.start(&id) {
+        Ok(state) => Ok(state),
+        Err(e) => {
+            let _ = runtime.delete(&id, true);
+            if bundle_dir.exists() {
+                let _ = fs::remove_dir_all(&bundle_dir);
+            }
             Err(TavikError::Execution(format!(
-                "Failed to run container '{}' from image '{}': {}",
+                "Failed to start container '{}' from image '{}': {}",
                 id, resolved_ref, e
             )))
         }

@@ -144,6 +144,13 @@ pub struct Linux {
     pub resources: Option<tavik_cgroups::CgroupResources>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seccomp: Option<tavik_security::SeccompProfile>,
+    /// Paths hidden from the container: files are covered with /dev/null,
+    /// directories with an empty read-only tmpfs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masked_paths: Vec<String>,
+    /// Paths remounted read-only inside the container.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readonly_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -258,6 +265,12 @@ impl Spec {
             return Err(TavikError::Config(
                 "Container process configuration is missing".to_string(),
             ));
+        }
+
+        if let Some(linux) = &self.linux {
+            for path in linux.masked_paths.iter().chain(&linux.readonly_paths) {
+                validate_container_path(path)?;
+            }
         }
 
         // Validate rootfs directory existence
@@ -396,10 +409,51 @@ impl Spec {
                 cgroups_path: None,
                 resources: None,
                 seccomp: None,
+                // Same lists runc and Docker use by default.
+                masked_paths: [
+                    "/proc/acpi",
+                    "/proc/asound",
+                    "/proc/interrupts",
+                    "/proc/kcore",
+                    "/proc/keys",
+                    "/proc/latency_stats",
+                    "/proc/sched_debug",
+                    "/proc/scsi",
+                    "/proc/timer_list",
+                    "/proc/timer_stats",
+                    "/sys/devices/virtual/powercap",
+                    "/sys/firmware",
+                ]
+                .map(String::from)
+                .to_vec(),
+                readonly_paths: [
+                    "/proc/bus",
+                    "/proc/fs",
+                    "/proc/irq",
+                    "/proc/sys",
+                    "/proc/sysrq-trigger",
+                ]
+                .map(String::from)
+                .to_vec(),
             }),
             annotations: HashMap::new(),
         }
     }
+}
+
+/// Masked and read-only paths must be absolute and must not climb out with `..`.
+fn validate_container_path(path: &str) -> Result<()> {
+    let p = Path::new(path);
+    if !p.is_absolute()
+        || p.components().any(|c| c == std::path::Component::ParentDir)
+        || p == Path::new("/")
+    {
+        return Err(TavikError::Config(format!(
+            "Masked and read-only paths must be absolute, below / and free of '..': {:?}",
+            path
+        )));
+    }
+    Ok(())
 }
 
 fn default_caps() -> Vec<String> {
@@ -435,5 +489,31 @@ mod tests {
 
         let loaded = Spec::load_from_bundle(temp.path()).unwrap();
         assert_eq!(loaded.oci_version, OCI_SPEC_VERSION);
+    }
+
+    #[test]
+    fn test_default_spec_protects_proc() {
+        let linux = Spec::default_linux().linux.unwrap();
+        assert!(linux.masked_paths.iter().any(|p| p == "/proc/kcore"));
+        assert!(linux.readonly_paths.iter().any(|p| p == "/proc/sys"));
+        assert!(linux
+            .readonly_paths
+            .iter()
+            .any(|p| p == "/proc/sysrq-trigger"));
+    }
+
+    #[test]
+    fn test_unsafe_masked_or_readonly_paths_are_rejected() {
+        let temp = tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("rootfs")).unwrap();
+        for bad in ["proc/kcore", "/proc/../etc", "/"] {
+            let mut spec = Spec::default_linux();
+            spec.linux.as_mut().unwrap().readonly_paths = vec![bad.to_string()];
+            assert!(spec.validate(temp.path()).is_err(), "accepted {bad:?}");
+            let mut spec = Spec::default_linux();
+            spec.linux.as_mut().unwrap().masked_paths = vec![bad.to_string()];
+            assert!(spec.validate(temp.path()).is_err(), "accepted {bad:?}");
+        }
+        assert!(Spec::default_linux().validate(temp.path()).is_ok());
     }
 }

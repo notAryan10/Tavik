@@ -1429,17 +1429,16 @@ fn find_tavikr_binary() -> Option<PathBuf> {
         }
     }
     if let Ok(cur) = std::env::current_exe() {
-        if let Some(parent) = cur.parent() {
-            let p1 = parent.join("tavikr");
-            if p1.exists() {
-                return Some(p1);
+        // Walk up to 5 ancestors to cover both legacy `target/<profile>/deps/<test>`
+        // and Cargo 1.100+ `target/<profile>/build/<pkg>/<hash>/out/<test>` layouts.
+        let mut dir = cur.parent();
+        for _ in 0..5 {
+            let Some(d) = dir else { break };
+            let candidate = d.join("tavikr");
+            if candidate.exists() {
+                return Some(candidate);
             }
-            if let Some(grandparent) = parent.parent() {
-                let p2 = grandparent.join("tavikr");
-                if p2.exists() {
-                    return Some(p2);
-                }
-            }
+            dir = d.parent();
         }
     }
     if let Ok(path_var) = std::env::var("PATH") {

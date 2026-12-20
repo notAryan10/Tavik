@@ -232,10 +232,13 @@ pub fn send_control_command(sock_path: &Path, cmd: &str) -> Result<String> {
     if unsafe { libc::connect(fd, &addr as *const _ as *const libc::sockaddr, len) } != 0 {
         let err = std::io::Error::last_os_error();
         unsafe { libc::close(fd) };
-        if err.raw_os_error() == Some(libc::ECONNREFUSED) {
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ECONNREFUSED | libc::ECONNRESET)
+        ) {
             return Err(TavikError::DaemonUnreachable(format!(
-                "Failed to connect to control socket at {:?}: connection refused (supervisor exited or socket is stale)",
-                sock_path
+                "Failed to connect to control socket at {:?}: {} (supervisor exited or socket is stale)",
+                sock_path, err
             )));
         }
         return Err(TavikError::Io(format!(
@@ -260,6 +263,12 @@ pub fn send_control_command(sock_path: &Path, cmd: &str) -> Result<String> {
                 continue;
             }
             unsafe { libc::close(fd) };
+            if matches!(err.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET)) {
+                return Err(TavikError::DaemonUnreachable(format!(
+                    "Failed to write to control socket at {:?}: {} (supervisor exited)",
+                    sock_path, err
+                )));
+            }
             return Err(TavikError::Io(format!(
                 "Failed to write to control socket: {}",
                 err
@@ -278,6 +287,12 @@ pub fn send_control_command(sock_path: &Path, cmd: &str) -> Result<String> {
                 continue;
             }
             unsafe { libc::close(fd) };
+            if err.raw_os_error() == Some(libc::ECONNRESET) {
+                return Err(TavikError::DaemonUnreachable(format!(
+                    "Failed to read from control socket at {:?}: {} (supervisor exited)",
+                    sock_path, err
+                )));
+            }
             return Err(TavikError::Io(format!(
                 "Failed to read from control socket: {}",
                 err

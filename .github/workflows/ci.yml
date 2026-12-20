@@ -115,5 +115,10 @@ jobs:
           echo "      test_e2e_real_supervisor_unexpected_exit_and_force_delete"
           echo "Run scripts/validate-rootful-arm64.sh on the local Linux ARM64 VM to verify these tests."
 
+      - name: Build standalone tavikr helper
+        run: cargo build -p tavik-runtime --bin tavikr
+
       - name: Run full workspace tests as ordinary user
+        env:
+          TAVIKR_PATH: ${{ github.workspace }}/target/debug/tavikr
         run: cargo test --workspace --no-fail-fast

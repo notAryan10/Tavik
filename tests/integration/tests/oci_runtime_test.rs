@@ -213,6 +213,81 @@ fn test_linux_container_pid_namespace_and_lifecycle() {
 }
 
 #[test]
+fn test_proc_masked_and_readonly_paths() {
+    #[cfg(target_os = "linux")]
+    {
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("Skipping rootful /proc protection test (requires root)");
+            return;
+        }
+
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let bundle_dir = temp.path().join("bundle");
+        let rootfs = bundle_dir.join("rootfs");
+        let bin_dir = rootfs.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        if Path::new("/usr/bin/busybox").exists() {
+            fs::copy("/usr/bin/busybox", bin_dir.join("busybox")).unwrap();
+        } else if Path::new("/bin/busybox").exists() {
+            fs::copy("/bin/busybox", bin_dir.join("busybox")).unwrap();
+        } else {
+            panic!("busybox not found on host");
+        }
+
+        let mut spec = Spec::default_linux();
+        if let Some(proc) = &mut spec.process {
+            // Each line records whether a write or read that should be blocked got through.
+            proc.args = vec![
+                "/bin/busybox".to_string(),
+                "sh".to_string(),
+                "-c".to_string(),
+                "{ echo x > /proc/sysrq-trigger && echo sysrq-writable || echo sysrq-blocked; \
+                   echo x > /proc/sys/kernel/domainname && echo sys-writable || echo sys-blocked; \
+                   test -s /proc/kcore && echo kcore-visible || echo kcore-masked; \
+                   { test ! -e /proc/scsi || test -z \"$(ls -A /proc/scsi)\"; } && echo scsi-masked || echo scsi-visible; \
+                 } > /result.txt; sleep 1"
+                    .to_string(),
+            ];
+        }
+        fs::write(
+            bundle_dir.join("config.json"),
+            serde_json::to_string_pretty(&spec).unwrap(),
+        )
+        .unwrap();
+
+        let executor = ContainerExecutor::new(state_dir).unwrap();
+        let container_id = "test-proc-protect-01";
+        executor.create(container_id, &bundle_dir).unwrap();
+        executor.start(container_id).unwrap();
+
+        let mut result = String::new();
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(50));
+            result = fs::read_to_string(rootfs.join("result.txt")).unwrap_or_default();
+            if result.lines().count() == 4 {
+                break;
+            }
+        }
+        let _ = executor.kill(container_id, 9);
+        let _ = executor.delete(container_id, true);
+
+        for expected in [
+            "sysrq-blocked",
+            "sys-blocked",
+            "kcore-masked",
+            "scsi-masked",
+        ] {
+            assert!(
+                result.lines().any(|l| l == expected),
+                "expected {expected:?} in container output, got {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn test_cgroups_pids_limit() {
     #[cfg(target_os = "linux")]
     {

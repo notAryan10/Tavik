@@ -1860,44 +1860,58 @@ fn make_path_readonly(path: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Hides `path`: a file is covered with /dev/null, a directory with an empty
-/// read-only tmpfs. A path the container does not have is skipped, as in runc.
+/// Hides `path`: a file is covered with the host `/dev/null` at `dev_null_src`,
+/// a directory with an empty read-only tmpfs. A path the container does not have
+/// is skipped, as in runc.
 #[cfg(target_os = "linux")]
-fn mask_path(path: &str, dev_null_fd: i32) -> std::result::Result<(), String> {
+fn mask_path(path: &str, dev_null_src: &str) -> std::result::Result<(), String> {
     use std::ffi::CString;
     let c_path = CString::new(path).map_err(|_| format!("Invalid masked path {:?}", path))?;
-    let null_src = CString::new(format!("/proc/self/fd/{}", dev_null_fd)).unwrap();
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Failed to stat masked path {}: {}", path, e)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing to mask symlink path '{}' during container setup",
+            path
+        ));
+    }
+
     unsafe {
-        if libc::mount(
-            null_src.as_ptr(),
-            c_path.as_ptr(),
-            std::ptr::null(),
-            libc::MS_BIND,
-            std::ptr::null(),
-        ) == 0
-        {
-            return Ok(());
-        }
-        let err = std::io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(libc::ENOENT) => return Ok(()),
-            Some(libc::ENOTDIR) => {}
-            _ => return Err(format!("Failed to mask {}: {}", path, err)),
-        }
-        let tmpfs = CString::new("tmpfs").unwrap();
-        if libc::mount(
-            tmpfs.as_ptr(),
-            c_path.as_ptr(),
-            tmpfs.as_ptr(),
-            libc::MS_RDONLY,
-            std::ptr::null(),
-        ) != 0
-        {
-            return Err(format!(
-                "Failed to mask directory {}: {}",
-                path,
-                std::io::Error::last_os_error()
-            ));
+        if meta.is_dir() {
+            let tmpfs = CString::new("tmpfs").unwrap();
+            if libc::mount(
+                tmpfs.as_ptr(),
+                c_path.as_ptr(),
+                tmpfs.as_ptr(),
+                libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                std::ptr::null(),
+            ) != 0
+            {
+                return Err(format!(
+                    "Failed to mask directory {}: {}",
+                    path,
+                    std::io::Error::last_os_error()
+                ));
+            }
+        } else {
+            let c_null = CString::new(dev_null_src).unwrap();
+            if libc::mount(
+                c_null.as_ptr(),
+                c_path.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND,
+                std::ptr::null(),
+            ) != 0
+            {
+                return Err(format!(
+                    "Failed to mask {}: {}",
+                    path,
+                    std::io::Error::last_os_error()
+                ));
+            }
         }
     }
     Ok(())
@@ -2230,20 +2244,6 @@ fn run_container_init_child(
         }
     }
 
-    // Hold the host /dev/null open across pivot_root: masked files are covered
-    // with it, and the container rootfs may not have a /dev/null of its own.
-    let dev_null = CString::new("/dev/null").unwrap();
-    let dev_null_fd = unsafe { libc::open(dev_null.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-    if dev_null_fd < 0 {
-        write_ready_error_and_exit(
-            safe_ready_fd,
-            &format!(
-                "Failed to open /dev/null: {}",
-                std::io::Error::last_os_error()
-            ),
-        );
-    }
-
     // pivot_root
     let old_root_rel = ".pivot_root";
     let old_root_path = rootfs_path.join(old_root_rel);
@@ -2272,7 +2272,20 @@ fn run_container_init_child(
                 ),
             );
         }
+    }
 
+    // Apply masked/read-only paths while host /dev/null is still reachable at /.pivot_root/dev/null.
+    // Paths resolve inside the new root from here on, and mask_path refuses symlinks.
+    let host_dev_null = format!("/{}/dev/null", old_root_rel);
+    if let Some(linux) = &spec.linux {
+        for path in &linux.masked_paths {
+            if let Err(e) = mask_path(path, &host_dev_null) {
+                write_ready_error_and_exit(safe_ready_fd, &e);
+            }
+        }
+    }
+
+    unsafe {
         // Unmount old root
         let old_root_unmount = CString::new(format!("/{}", old_root_rel)).unwrap();
         if libc::umount2(old_root_unmount.as_ptr(), libc::MNT_DETACH) != 0 {
@@ -2287,22 +2300,12 @@ fn run_container_init_child(
         let _ = libc::rmdir(old_root_unmount.as_ptr());
     }
 
-    // Paths resolve inside the new root from here on, so a symlink in the
-    // image cannot point a mount at the host.
     if let Some(linux) = &spec.linux {
         for path in &linux.readonly_paths {
             if let Err(e) = make_path_readonly(path) {
                 write_ready_error_and_exit(safe_ready_fd, &e);
             }
         }
-        for path in &linux.masked_paths {
-            if let Err(e) = mask_path(path, dev_null_fd) {
-                write_ready_error_and_exit(safe_ready_fd, &e);
-            }
-        }
-    }
-    unsafe {
-        libc::close(dev_null_fd);
     }
 
     let proc = match &spec.process {

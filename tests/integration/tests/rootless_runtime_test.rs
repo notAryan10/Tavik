@@ -89,6 +89,8 @@ mod linux_rootless_tests {
                 cgroups_path: None,
                 resources: None,
                 seccomp: None,
+                masked_paths: vec![],
+                readonly_paths: vec![],
             }),
             annotations: std::collections::HashMap::new(),
         }

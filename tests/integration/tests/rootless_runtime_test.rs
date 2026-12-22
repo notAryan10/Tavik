@@ -371,12 +371,24 @@ mod linux_rootless_tests {
 
         // The first link stays inside the rootfs and must work, which shows that the
         // others fail because of where they point.
-        for (n, (link_target, destination, allowed)) in [
-            ("/tmp".to_string(), "/link/evil", true),
-            (format!("/.pivot_root{host}"), "/link/evil", false),
-            (host.to_string(), "/link/evil", false),
-            ("/proc/self/root".to_string(), "/link/evil", false),
-            ("/proc/sys".to_string(), "/link", false),
+        for (n, (link_target, destination, refusal)) in [
+            ("/tmp".to_string(), "/link/evil", None),
+            (
+                format!("/.pivot_root{host}"),
+                "/link/evil",
+                Some("File exists"),
+            ),
+            (host.to_string(), "/link/evil", Some("File exists")),
+            (
+                "/proc/self/root".to_string(),
+                "/link/evil",
+                Some("symbolic links"),
+            ),
+            (
+                "/proc/sys".to_string(),
+                "/link",
+                Some("over /proc is not allowed"),
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -395,17 +407,49 @@ mod linux_rootless_tests {
 
             let executor = ContainerExecutor::new(temp.path().join("state")).unwrap();
             let id = format!("rootless-escape-{n}");
-            let created = executor.create(&id, &bundle_dir);
-            assert_eq!(
-                created.is_ok(),
-                allowed,
-                "mount through link to {link_target}: {created:?}"
-            );
-            if allowed {
-                executor.delete(&id, true).unwrap();
+            match (executor.create(&id, &bundle_dir), refusal) {
+                (Ok(_), None) => executor.delete(&id, true).unwrap(),
+                (Err(e), Some(reason)) => assert!(
+                    e.to_string().contains(reason),
+                    "link to {link_target}: expected {reason:?}, got: {e}"
+                ),
+                (result, _) => panic!("mount through link to {link_target}: {result:?}"),
             }
             assert_eq!(fs::read_dir(&host_dir).unwrap().count(), 0);
         }
+    }
+
+    #[test]
+    fn test_rootless_create_reports_full_setup_error() {
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("Skipping unprivileged setup error test (running as root)");
+            return;
+        }
+
+        let temp = tempdir().unwrap();
+        let bundle_dir = temp.path().join("bundle");
+        copy_busybox_rootfs(&bundle_dir);
+        // The reason comes after a long path, so a short buffer would cut it off.
+        let destination = format!("/{}", ["d".repeat(200).as_str(); 4].join("/"));
+        let mut spec = single_id_script_spec("true");
+        spec.mounts = vec![Mount {
+            destination: destination.clone(),
+            source: None,
+            mount_type: Some("nosuchfs".to_string()),
+            options: vec![],
+        }];
+        write_spec(&bundle_dir, &spec);
+
+        let executor = ContainerExecutor::new(temp.path().join("state")).unwrap();
+        let err = executor
+            .create("rootless-setup-error", &bundle_dir)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&destination), "unexpected error: {err}");
+        assert!(
+            err.contains("nosuchfs: No such device"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

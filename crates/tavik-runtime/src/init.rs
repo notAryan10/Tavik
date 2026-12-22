@@ -1,6 +1,5 @@
 #[cfg(target_os = "linux")]
 use crate::spec::{ContainerState, ContainerStatus, Spec};
-#[cfg(target_os = "linux")]
 use std::fs;
 use std::path::Path;
 #[cfg(target_os = "linux")]
@@ -420,6 +419,29 @@ pub fn write_control_response(client_fd: i32, resp: &str) -> std::io::Result<()>
     Ok(())
 }
 
+const INIT_ERROR_FILE: &str = "init.error";
+
+/// Saves why `tavikr init` failed, for the process that launched it.
+///
+/// A file is used because the supervisor that init leaves behind inherits stderr:
+/// a caller reading stderr through a pipe would block until the container exits.
+pub fn record_init_error(container_dir: &Path, err: &TavikError) {
+    if let Ok(json) = serde_json::to_string(err) {
+        let _ = fs::write(container_dir.join(INIT_ERROR_FILE), json);
+    }
+}
+
+/// Reads the error saved by [`record_init_error`], if there is one.
+pub fn read_init_error(container_dir: &Path) -> Option<TavikError> {
+    let json = fs::read_to_string(container_dir.join(INIT_ERROR_FILE)).ok()?;
+    serde_json::from_str(&json).ok()
+}
+
+/// Size of the buffers that carry setup errors to the caller. Matches `PIPE_BUF`,
+/// up to which a pipe write arrives in one piece.
+#[cfg(target_os = "linux")]
+const ERROR_BUF_LEN: usize = 4096;
+
 #[cfg(target_os = "linux")]
 fn write_ready_error_and_exit(ready_fd: i32, msg: &str) -> ! {
     unsafe {
@@ -539,7 +561,7 @@ pub fn run_init_trampoline(state_dir: &Path, id: &str) -> Result<()> {
             libc::close(trampoline_pipe[1]);
         };
 
-        let mut buf = [0u8; 256];
+        let mut buf = [0u8; ERROR_BUF_LEN];
         let n = unsafe {
             libc::read(
                 trampoline_pipe[0],
@@ -1100,7 +1122,7 @@ pub fn run_init_trampoline(state_dir: &Path, id: &str) -> Result<()> {
     }
 
     // 11. Wait for child init process to signal readiness over pipe
-    let mut buf = [0u8; 512];
+    let mut buf = [0u8; ERROR_BUF_LEN];
     let n = unsafe {
         libc::read(
             ready_pipe[0],

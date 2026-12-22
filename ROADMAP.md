@@ -27,15 +27,19 @@
 - [x] Daemon RPC integration for OCI container lifecycle management (`tavik container ...`).
 - [x] Empirical Linux ARM64 integration testing verifying PID 1, procfs, and filesystem isolation.
 
-## Phase 3: Resource Governance & Security Controls (In Progress — Rootless Next)
+## Phase 3: Resource Governance & Security Controls (In Progress)
 - [x] cgroups v2 resource controllers (`cpu`, `memory`, `pids`) and atomic `cgroup.kill` with `pidfd` fallback (`tavik-cgroups`).
 - [x] Linux capabilities bounding, effective, inheritable, and ambient sets with dynamic `cap_last_cap` validation (`tavik-security`).
 - [x] Seccomp BPF syscall compiler and kernel installer for `aarch64` and `x86_64` (`tavik-security`).
 - [x] `PR_SET_NO_NEW_PRIVS` enforcement and UID/GID/supplementary-group privilege transitions.
 - [x] Race-free `pidfd` lifecycle supervision, durable cgroup ownership markers, and failure/recovery handling.
-- [ ] Rootless container execution (user namespaces, UID/GID mappings, subuid/subgid, delegated cgroups v2, rootless mounts/filesystem).
-- [ ] Rootless lifecycle, recovery, and isolation tests on Linux ARM64.
-- [ ] Read-only rootfs and full OCI `maskedPaths`/`readonlyPaths` hardening on `main`.
+- [x] Rootless container execution (user namespaces, UID/GID mappings, subuid/subgid, delegated cgroups v2).
+- [x] Rootless lifecycle and ID-mapping tests (`rootless_runtime_test.rs`); each skips itself when the host lacks what it needs.
+- [ ] Rootless failure-recovery tests on Linux ARM64.
+- [x] OCI `maskedPaths`/`readonlyPaths` hardening.
+- [x] Read-only rootfs (`root.readonly`).
+- [x] OCI `mounts` (bind, `tmpfs`, `devpts`, `sysfs`) and default `/dev` device files.
+- [ ] Shared and slave mount propagation.
 
 ## Phase 4: Image & Storage Engine (In Progress)
 - [x] OCI Image Specification v1.1 config parsing, UID/GID/volume resolution (`tavik-image`).
@@ -43,9 +47,12 @@
 - [x] Content-Addressable Storage (CAS) with SHA-256 verification, deduplication, and metadata locking (`tavik-store`).
 - [x] Tar layer unpacker (raw/gzip/zstd) with whiteouts, opaque whiteouts, and descriptor-relative path-traversal prevention (`tavik-image`).
 - [x] End-to-end `ImageService` bundle assembly and container execution (`tavik-core`).
-- [ ] CLI commands for pulling and running images (`tavik pull`, `tavik run`).
-- [ ] OverlayFS copy-on-write snapshot driver with layer deduplication.
-- [ ] Storage garbage collection and disk quota accounting.
+- [x] CLI commands for images and containers (`tavik pull`, `images`, `rmi`, `run`, `logs`, `gc`, `container ls`, `container stop`).
+- [x] OverlayFS writable layer per container over a shared, cached image root filesystem.
+- [ ] OverlayFS lowerdir per image layer, so images share unpacked layers.
+- [ ] Automated Linux tests for `tavik run` and the OverlayFS mount.
+- [x] Reference-aware image garbage collection (`tavik gc`).
+- [ ] Disk quota accounting.
 
 ## Phase 5: Incremental Build Engine
 - [ ] Dockerfile syntax parser and AST generator.

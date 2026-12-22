@@ -135,6 +135,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Init { id, state_dir } => {
             if let Err(e) = tavik_runtime::init::run_init_trampoline(&state_dir, &id) {
                 eprintln!("tavikr init error: {}", e);
+                tavik_runtime::init::record_init_error(&state_dir.join(&id), &e);
                 std::process::exit(1);
             }
         }

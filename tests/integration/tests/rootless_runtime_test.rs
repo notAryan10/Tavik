@@ -369,11 +369,14 @@ mod linux_rootless_tests {
         fs::create_dir(&host_dir).unwrap();
         let host = host_dir.to_str().unwrap();
 
-        for (n, (link_target, destination)) in [
-            (format!("/.pivot_root{host}"), "/link/evil"),
-            (host.to_string(), "/link/evil"),
-            ("/proc/self/root".to_string(), "/link/evil"),
-            ("/proc/sys".to_string(), "/link"),
+        // The first link stays inside the rootfs and must work, which shows that the
+        // others fail because of where they point.
+        for (n, (link_target, destination, allowed)) in [
+            ("/tmp".to_string(), "/link/evil", true),
+            (format!("/.pivot_root{host}"), "/link/evil", false),
+            (host.to_string(), "/link/evil", false),
+            ("/proc/self/root".to_string(), "/link/evil", false),
+            ("/proc/sys".to_string(), "/link", false),
         ]
         .into_iter()
         .enumerate()
@@ -391,13 +394,16 @@ mod linux_rootless_tests {
             write_spec(&bundle_dir, &spec);
 
             let executor = ContainerExecutor::new(temp.path().join("state")).unwrap();
-            let err = executor
-                .create(&format!("rootless-escape-{n}"), &bundle_dir)
-                .expect_err(&format!("mount through link to {link_target} must fail"));
-            assert!(
-                err.to_string().contains("Failed to mount /link"),
-                "unexpected error for {link_target}: {err}"
+            let id = format!("rootless-escape-{n}");
+            let created = executor.create(&id, &bundle_dir);
+            assert_eq!(
+                created.is_ok(),
+                allowed,
+                "mount through link to {link_target}: {created:?}"
             );
+            if allowed {
+                executor.delete(&id, true).unwrap();
+            }
             assert_eq!(fs::read_dir(&host_dir).unwrap().count(), 0);
         }
     }

@@ -161,17 +161,19 @@ Areas of investigation include:
 
 ### 2. Intelligent storage
 
-TAVIK's planned storage architecture combines content-addressable storage with Linux filesystem technologies.
+TAVIK's storage architecture combines content-addressable storage with Linux filesystem technologies.
 
-Planned capabilities:
+Implemented:
 
-- Content-addressable image blobs.
-- Image-layer deduplication.
-- OverlayFS snapshots.
-- Copy-on-write filesystems.
-- Storage reference tracking.
-- Garbage collection.
-- Efficient compression.
+- Content-addressable image blobs, deduplicated by digest.
+- An OverlayFS copy-on-write layer per container over a shared, cached image root filesystem.
+- Storage reference tracking and garbage collection.
+- gzip and zstd layers.
+
+Planned:
+
+- Sharing unpacked layers between images.
+- Disk quota accounting.
 
 ### 3. Intelligent builds
 
@@ -203,7 +205,7 @@ TAVIK intends to build on established technologies wherever possible.
 
 Security is a fundamental part of TAVIK's architecture.
 
-The planned Linux security model includes:
+The Linux security model includes:
 
 - PID namespaces.
 - Mount namespaces.
@@ -215,7 +217,8 @@ The planned Linux security model includes:
 - Linux capabilities.
 - Seccomp.
 - Rootless container execution.
-- Read-only root filesystem support.
+- Masked and read-only `/proc` paths.
+- Read-only root filesystem (`root.readonly`).
 - No-new-privileges.
 
 TAVIK will prioritize least privilege, explicit isolation boundaries, safe filesystem handling, and secure daemon communication.
@@ -232,9 +235,9 @@ Development is organized into incremental phases.
 |---|---|---|
 | Phase 0 | Research and architecture | Complete |
 | Phase 1 | Foundation engine | Complete |
-| Phase 2 | OCI container runtime (`tavikr`) | Complete (rootful) |
-| Phase 3 | Security, cgroups v2, and rootless execution | In progress (rootless next) |
-| Phase 4 | Image, registry, and storage engine | In progress (pull/CAS/unpack complete; OverlayFS & CLI next) |
+| Phase 2 | OCI container runtime (`tavikr`) | Complete |
+| Phase 3 | Security, cgroups v2, and rootless execution | In progress (rootless and read-only rootfs done; recovery tests next) |
+| Phase 4 | Image, registry, and storage engine | In progress (pull, run, OverlayFS, and GC work; quotas next) |
 | Phase 5 | Incremental build engine | Planned |
 | Phase 6 | Networking | Planned |
 | Phase 7 | Advanced performance | Planned |
@@ -242,20 +245,23 @@ Development is organized into incremental phases.
 
 ### What currently works?
 
-Implemented and verified on Linux ARM64 (rootful validation):
+Implemented:
 
 - Rust workspace across 10 crates (`tavik-common`, `tavik-core`, `tavik-daemon`, `tavik-cli`, `tavik-runtime`, `tavik-cgroups`, `tavik-security`, `tavik-registry`, `tavik-store`, `tavik-image`).
-- CLI (`tavik`) with foundation commands (`version`, `ping`, `shutdown`, `info`, `daemon`, `ps`, `inspect`, `stop`, `run-task`) and OCI container lifecycle commands (`container <create|start|state|kill|rm|spec>`).
+- CLI (`tavik`) with foundation commands (`version`, `ping`, `shutdown`, `info`, `daemon`, `ps`, `inspect`, `stop`, `run-task`), image commands (`pull`, `images`, `rmi`, `run`, `logs`, `gc`), and OCI container lifecycle commands (`container <create|start|stop|ls|state|kill|rm|spec>`).
 - Daemon (`tavikd`) over Unix domain sockets with length-delimited JSON-RPC framing, atomic persistent state, process supervision, and boot-time PID reconciliation.
-- Rootful OCI container runtime (`tavikr`) with dedicated single-threaded `init` trampoline, PID/mount/UTS/IPC/net namespaces, `pivot_root`, `/proc` mount, `close_range`, FIFO `create`→`start` sync, `pidfd` supervision/termination, durable cgroup ownership, and stale-socket/failure recovery.
+- OCI container runtime (`tavikr`) with dedicated single-threaded `init` trampoline, PID/mount/UTS/IPC/net namespaces, `pivot_root`, `/proc` mount, `close_range`, FIFO `create`→`start` sync, `pidfd` supervision/termination, durable cgroup ownership, and stale-socket/failure recovery.
+- Rootless execution with user namespaces, subuid/subgid mappings, and delegated cgroups v2.
+- OCI `maskedPaths` and `readonlyPaths` protection for `/proc`, and read-only root filesystems (`root.readonly`).
+- OverlayFS writable layers for `tavik run`, and image garbage collection that keeps data still used by containers. These do not have automated Linux tests yet.
 - cgroups v2 manager (`cpu`, `memory`, `pids`, `cgroup.kill` with `pidfd` fallback).
 - Linux capabilities (dynamic `cap_last_cap`), `PR_SET_NO_NEW_PRIVS`, and seccomp BPF compilation/installation (`aarch64` / `x86_64`).
 - OCI registry pull client (tested live against Docker Hub `alpine`), SHA-256 CAS store, gzip/zstd/raw tar layer unpacker with whiteout & path-traversal protection, UID/GID/group resolution, and `ImageService` end-to-end bundle execution.
-- 297 workspace tests passing on Linux ARM64 (including 43 rootful tests via `scripts/validate-rootful-arm64.sh`).
+- Workspace tests run in CI on Linux ARM64 and x86-64. Tests that need root run through `scripts/validate-rootful-arm64.sh`; the 2026-12-19 inventory was 297 tests, 43 of them rootful.
 
-**Not yet implemented:** rootless container execution (user namespaces, subuid/subgid, delegated cgroups v2), `tavik pull`/`tavik run` CLI wiring, OverlayFS snapshotter, networking, and image builds.
+**Not yet implemented:** disk quotas, container networking, and image builds.
 
-**Next milestone:** Phase 3 closure — rootless container execution.
+**Next milestone:** closing Phases 3 and 4 — rootless recovery tests, Linux tests for `tavik run`, and disk quotas.
 
 ---
 
@@ -276,7 +282,8 @@ For actual Linux container runtime development:
 - Linux namespaces.
 - cgroups v2.
 - Appropriate mount capabilities.
-- OverlayFS support for the planned storage implementation.
+- OverlayFS support (used by `tavik run`).
+- `uidmap` (`newuidmap`/`newgidmap`) and subuid/subgid ranges for multi-ID rootless containers.
 
 macOS and Windows can be used as development hosts, but running Linux containers requires a Linux environment, such as a virtual machine.
 
@@ -334,6 +341,14 @@ cargo run -p tavik-cli -- version
 cargo run -p tavik-cli -- info
 cargo run -p tavik-cli -- ping
 cargo run -p tavik-cli -- ps
+```
+
+On Linux, with the daemon running:
+
+```bash
+cargo run -p tavik-cli -- pull alpine:latest
+cargo run -p tavik-cli -- run --help
+cargo run -p tavik-cli -- container ls
 ```
 
 Available commands may evolve as development progresses. Consult the CLI help output for the current command set.

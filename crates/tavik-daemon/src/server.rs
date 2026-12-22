@@ -203,128 +203,96 @@ async fn handle_connection(
                 Err(err) => Response::err(req_id, err),
             },
             Action::ContainerCreate { id, bundle } => {
-                match runtime.create(&id, Path::new(&bundle)) {
-                    Ok(state) => Response::ok(req_id, &state)?,
-                    Err(err) => Response::err(req_id, err),
+                if let Err(err) = validate_container_id(&id) {
+                    Response::err(req_id, err)
+                } else {
+                    match runtime.create(&id, Path::new(&bundle)) {
+                        Ok(state) => Response::ok(req_id, &state)?,
+                        Err(err) => Response::err(req_id, err),
+                    }
                 }
             }
-            Action::ContainerStart { id } => match runtime.start(&id) {
-                Ok(state) => Response::ok(req_id, &state)?,
-                Err(err) => Response::err(req_id, err),
-            },
+            Action::ContainerStart { id } => {
+                if let Err(err) = validate_container_id(&id) {
+                    Response::err(req_id, err)
+                } else {
+                    match runtime.start(&id) {
+                        Ok(state) => Response::ok(req_id, &state)?,
+                        Err(err) => Response::err(req_id, err),
+                    }
+                }
+            }
             Action::ContainerStop {
                 id,
                 signal,
                 timeout_secs,
-            } => {
-                let sig_num = signal.as_deref().map(parse_signal);
-                let timeout = timeout_secs.map(std::time::Duration::from_secs);
-                match runtime.stop(&id, sig_num, timeout) {
-                    Ok(state) => Response::ok(req_id, &state)?,
-                    Err(err) => Response::err(req_id, err),
-                }
-            }
-            Action::ContainerState { id } => match runtime.load_state(&id) {
+            } => match handle_container_stop(&runtime, &id, signal.as_deref(), timeout_secs) {
                 Ok(state) => Response::ok(req_id, &state)?,
                 Err(err) => Response::err(req_id, err),
             },
-            Action::ContainerList => match runtime.list() {
+            Action::ContainerState { id } => {
+                if let Err(err) = validate_container_id(&id) {
+                    Response::err(req_id, err)
+                } else {
+                    match runtime.load_state(&id) {
+                        Ok(state) => Response::ok(req_id, &state)?,
+                        Err(err) => Response::err(req_id, err),
+                    }
+                }
+            }
+            Action::ContainerList => match runtime.list_readable() {
                 Ok(states) => Response::ok(req_id, &states)?,
                 Err(err) => Response::err(req_id, err),
             },
             Action::ContainerKill { id, signal } => {
-                let sig_num = parse_signal(&signal);
-                match runtime.kill(&id, sig_num) {
+                match handle_container_kill(&runtime, &id, &signal) {
                     Ok(()) => Response::ok(req_id, &format!("Signal {} sent", signal))?,
                     Err(err) => Response::err(req_id, err),
                 }
             }
-            Action::ContainerDelete { id, force } => match runtime.delete(&id, force) {
-                Ok(()) => {
-                    let managed_bundle = state_dir.join("bundles").join(&id);
-                    if managed_bundle.exists() {
-                        if let Err(e) = fs::remove_dir_all(&managed_bundle) {
-                            warn!(
-                                "Failed to remove managed bundle {:?} after deleting '{}': {}",
-                                managed_bundle, id, e
-                            );
-                        }
-                    }
-                    Response::ok(req_id, &format!("Container {} deleted", id))?
-                }
-                Err(err) => Response::err(req_id, err),
-            },
-            Action::ContainerLogs { id } => match runtime.logs(&id) {
-                Ok((stdout, stderr)) => {
-                    Response::ok(req_id, &ContainerLogsResponse { id, stdout, stderr })?
-                }
-                Err(err) => Response::err(req_id, err),
-            },
-            Action::ImageGc => {
-                let mut protected = std::collections::HashSet::new();
-                let mut protected_manifests = std::collections::HashSet::new();
-                if let Ok(images) = image_service.store().metadata().list_images().await {
-                    for img in images {
-                        let key = img
-                            .manifest_digest
-                            .strip_prefix("sha256:")
-                            .unwrap_or(&img.manifest_digest)
-                            .to_string();
-                        protected_manifests.insert(key);
-                    }
-                }
-                if let Ok(containers) = runtime.list() {
-                    for c in containers {
-                        if let Some(m) = c.annotations.get("tavik.image.manifest_digest") {
-                            let key = m.strip_prefix("sha256:").unwrap_or(m).to_string();
-                            protected_manifests.insert(key);
-                        }
-                        if let Some(d) = c.annotations.get("tavik.image.config_digest") {
-                            protected.insert(d.clone());
-                        }
-                        if let Some(raw) = c.annotations.get("tavik.image.layer_digests") {
-                            if let Ok(digests) = serde_json::from_str::<Vec<String>>(raw) {
-                                protected.extend(digests);
-                            }
-                        }
-                    }
-                }
-                // Remove unused cached immutable image lowerdirs.
-                let images_cache = state_dir.join("images");
-                if let Ok(entries) = fs::read_dir(&images_cache) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if !path.is_dir() {
-                            continue;
-                        }
-                        if let Some(name) = entry.file_name().to_str() {
-                            if !name.starts_with('.') && !protected_manifests.contains(name) {
-                                if let Err(e) = fs::remove_dir_all(&path) {
-                                    warn!("Failed to remove cached image rootfs {:?}: {}", path, e);
+            Action::ContainerDelete { id, force } => {
+                if let Err(err) = validate_container_id(&id) {
+                    Response::err(req_id, err)
+                } else {
+                    match runtime.delete(&id, force) {
+                        Ok(()) => {
+                            let managed_bundle = state_dir.join("bundles").join(&id);
+                            if managed_bundle.exists() {
+                                if let Err(e) = fs::remove_dir_all(&managed_bundle) {
+                                    Response::err(
+                                        req_id,
+                                        TavikError::Io(format!(
+                                            "Container '{}' deleted, but failed to remove managed bundle {:?}: {}",
+                                            id, managed_bundle, e
+                                        )),
+                                    )
+                                } else {
+                                    Response::ok(req_id, &format!("Container {} deleted", id))?
                                 }
+                            } else {
+                                Response::ok(req_id, &format!("Container {} deleted", id))?
                             }
                         }
+                        Err(err) => Response::err(req_id, err),
                     }
-                }
-                match image_service
-                    .store()
-                    .gc_unreferenced_blobs(&protected)
-                    .await
-                {
-                    Ok(report) => Response::ok(
-                        req_id,
-                        &GcSummary {
-                            removed_blobs: report.removed_blobs,
-                            kept_blobs: report.kept_blobs,
-                            reclaimed_bytes: report.reclaimed_bytes,
-                        },
-                    )?,
-                    Err(e) => Response::err(
-                        req_id,
-                        TavikError::Execution(format!("Failed to run image GC: {}", e)),
-                    ),
                 }
             }
+            Action::ContainerLogs { id } => {
+                if let Err(err) = validate_container_id(&id) {
+                    Response::err(req_id, err)
+                } else {
+                    match runtime.logs(&id) {
+                        Ok((stdout, stderr)) => {
+                            Response::ok(req_id, &ContainerLogsResponse { id, stdout, stderr })?
+                        }
+                        Err(err) => Response::err(req_id, err),
+                    }
+                }
+            }
+            Action::ImageGc => match handle_image_gc(state_dir, &runtime, &image_service).await {
+                Ok(summary) => Response::ok(req_id, &summary)?,
+                Err(err) => Response::err(req_id, err),
+            },
             Action::ContainerRun(params) => {
                 match handle_container_run(state_dir, &runtime, &image_service, &registry, params)
                     .await
@@ -431,14 +399,136 @@ async fn handle_image_pull(
 
 fn validate_container_id(id: &str) -> Result<()> {
     if id.is_empty()
+        || id == "."
         || id.contains('/')
         || id.contains('\\')
         || id.contains("..")
         || id.contains('\0')
+        || id.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(TavikError::Config(format!("Invalid container ID '{}'", id)));
     }
     Ok(())
+}
+
+fn handle_container_stop(
+    runtime: &ContainerExecutor,
+    id: &str,
+    signal: Option<&str>,
+    timeout_secs: Option<u64>,
+) -> Result<tavik_runtime::ContainerState> {
+    validate_container_id(id)?;
+    let sig_num = match signal {
+        Some(sig) => Some(parse_stop_signal(sig)?),
+        None => {
+            let state = runtime.load_state(id)?;
+            match state.annotations.get("tavik.stop_signal") {
+                Some(sig) => Some(parse_stop_signal(sig)?),
+                None => None,
+            }
+        }
+    };
+    let timeout = timeout_secs.map(std::time::Duration::from_secs);
+    runtime.stop(id, sig_num, timeout)
+}
+
+fn handle_container_kill(runtime: &ContainerExecutor, id: &str, signal: &str) -> Result<()> {
+    validate_container_id(id)?;
+    let sig_num = parse_kill_signal(signal)?;
+    runtime.kill(id, sig_num)
+}
+
+async fn handle_image_gc(
+    state_dir: &Path,
+    runtime: &ContainerExecutor,
+    image_service: &ImageService,
+) -> Result<GcSummary> {
+    let mut protected = std::collections::HashSet::new();
+    let mut protected_manifests = std::collections::HashSet::new();
+
+    let images = image_service
+        .store()
+        .metadata()
+        .list_images()
+        .await
+        .map_err(|e| TavikError::Execution(format!("GC aborted: failed to list images: {}", e)))?;
+    for img in images {
+        let key = img
+            .manifest_digest
+            .strip_prefix("sha256:")
+            .unwrap_or(&img.manifest_digest)
+            .to_string();
+        protected_manifests.insert(key);
+    }
+
+    let containers = runtime.list().map_err(|e| {
+        TavikError::Execution(format!("GC aborted: failed to list containers: {}", e))
+    })?;
+    for c in containers {
+        if let Some(m) = c.annotations.get("tavik.image.manifest_digest") {
+            let key = m.strip_prefix("sha256:").unwrap_or(m).to_string();
+            protected_manifests.insert(key);
+        }
+        if let Some(d) = c.annotations.get("tavik.image.config_digest") {
+            protected.insert(d.clone());
+        }
+        if let Some(raw) = c.annotations.get("tavik.image.layer_digests") {
+            let digests = serde_json::from_str::<Vec<String>>(raw).map_err(|e| {
+                TavikError::Execution(format!(
+                    "GC aborted: invalid layer_digests annotation on container '{}': {}",
+                    c.id, e
+                ))
+            })?;
+            protected.extend(digests);
+        }
+    }
+
+    // Remove unused cached immutable image lowerdirs.
+    let images_cache = state_dir.join("images");
+    match fs::read_dir(&images_cache) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    TavikError::Io(format!(
+                        "Failed to read cached image entry in {:?}: {}",
+                        images_cache, e
+                    ))
+                })?;
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                if let Some(name) = entry.file_name().to_str() {
+                    if !name.starts_with('.') && !protected_manifests.contains(name) {
+                        fs::remove_dir_all(&path).map_err(|e| {
+                            TavikError::Io(format!(
+                                "Failed to remove cached image rootfs {:?}: {}",
+                                path, e
+                            ))
+                        })?;
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(TavikError::Io(format!(
+                "GC aborted: failed to scan cached images directory {:?}: {}",
+                images_cache, e
+            )));
+        }
+    }
+
+    let report = image_service
+        .store()
+        .gc_unreferenced_blobs(&protected)
+        .await
+        .map_err(|e| TavikError::Execution(format!("Failed to run image GC: {}", e)))?;
+    Ok(GcSummary {
+        removed_blobs: report.removed_blobs,
+        kept_blobs: report.kept_blobs,
+        reclaimed_bytes: report.reclaimed_bytes,
+    })
 }
 
 async fn handle_container_run(
@@ -536,27 +626,205 @@ async fn handle_container_run(
     match runtime.start(&id) {
         Ok(state) => Ok(state),
         Err(e) => {
-            let _ = runtime.delete(&id, true);
-            if bundle_dir.exists() {
-                let _ = fs::remove_dir_all(&bundle_dir);
+            match runtime.delete(&id, true) {
+                Ok(()) => {
+                    if bundle_dir.exists() {
+                        if let Err(rm_err) = fs::remove_dir_all(&bundle_dir) {
+                            return Err(TavikError::Execution(format!(
+                                "Failed to start container '{}' from image '{}': {}; runtime deleted, but failed to remove bundle {:?}: {}",
+                                id, resolved_ref, e, bundle_dir, rm_err
+                            )));
+                        }
+                    }
+                    Err(TavikError::Execution(format!(
+                        "Failed to start container '{}' from image '{}': {}",
+                        id, resolved_ref, e
+                    )))
+                }
+                Err(del_err) => Err(TavikError::Execution(format!(
+                    "Failed to start container '{}' from image '{}': {}; runtime cleanup also failed ({}), bundle preserved at {:?} for recovery",
+                    id, resolved_ref, e, del_err, bundle_dir
+                ))),
             }
-            Err(TavikError::Execution(format!(
-                "Failed to start container '{}' from image '{}': {}",
-                id, resolved_ref, e
-            )))
         }
     }
 }
 
-fn parse_signal(sig: &str) -> i32 {
-    match sig.to_uppercase().as_str() {
-        "SIGTERM" | "15" => 15,
-        "SIGKILL" | "9" => 9,
-        "SIGINT" | "2" => 2,
-        "SIGHUP" | "1" => 1,
-        "SIGQUIT" | "3" => 3,
-        "SIGSTOP" | "19" => 19,
-        "SIGCONT" | "18" => 18,
-        other => other.parse::<i32>().unwrap_or(15),
+fn parse_stop_signal(sig: &str) -> Result<i32> {
+    tavik_core::image_service::parse_signal(sig)
+        .map_err(|e| TavikError::Config(format!("Invalid stop signal '{}': {}", sig, e)))
+}
+
+fn parse_kill_signal(sig: &str) -> Result<i32> {
+    let trimmed = sig.trim();
+    match trimmed.to_ascii_uppercase().as_str() {
+        "SIGSTOP" | "STOP" | "19" => Ok(19),
+        "SIGCONT" | "CONT" | "18" => Ok(18),
+        _ => tavik_core::image_service::parse_signal(sig)
+            .map_err(|e| TavikError::Config(format!("Invalid kill signal '{}': {}", sig, e))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_container_id() {
+        assert!(validate_container_id("my-container_1.2").is_ok());
+        assert!(validate_container_id("abc123").is_ok());
+
+        for bad in [
+            "", ".", "..", "a/b", "a\\b", "foo..bar", "foo\0bar", "foo bar", "foo\tbar", "foo\nbar",
+        ] {
+            assert!(
+                validate_container_id(bad).is_err(),
+                "expected {:?} to be rejected",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_stop_signal() {
+        assert_eq!(parse_stop_signal("SIGTERM").unwrap(), 15);
+        assert_eq!(parse_stop_signal("term").unwrap(), 15);
+        assert_eq!(parse_stop_signal("SIGQUIT").unwrap(), 3);
+        assert_eq!(parse_stop_signal("9").unwrap(), 9);
+
+        for bad in [
+            "", "   ", "SIGNOPE", "0", "-1", "99", "SIGSTOP", "SIGCONT", "19", "18",
+        ] {
+            assert!(
+                parse_stop_signal(bad).is_err(),
+                "expected stop signal {:?} to be rejected",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_kill_signal() {
+        assert_eq!(parse_kill_signal("SIGKILL").unwrap(), 9);
+        assert_eq!(parse_kill_signal("SIGSTOP").unwrap(), 19);
+        assert_eq!(parse_kill_signal("stop").unwrap(), 19);
+        assert_eq!(parse_kill_signal("19").unwrap(), 19);
+        assert_eq!(parse_kill_signal("SIGCONT").unwrap(), 18);
+        assert_eq!(parse_kill_signal("18").unwrap(), 18);
+
+        for bad in ["", "SIGNOPE", "0", "-5", "65"] {
+            assert!(
+                parse_kill_signal(bad).is_err(),
+                "expected kill signal {:?} to be rejected",
+                bad
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_handle_image_gc_fails_closed_on_corrupt_container_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().to_path_buf();
+        let runtime_dir = state_dir.join("runtime");
+        let bad_container = runtime_dir.join("broken-1");
+        fs::create_dir_all(&bad_container).unwrap();
+        fs::write(bad_container.join("state.json"), "{corrupt").unwrap();
+
+        let runtime = ContainerExecutor::new(runtime_dir).unwrap();
+        let store = ContentStore::new(state_dir.join("store")).unwrap();
+        let image_service = ImageService::new(Arc::new(store));
+
+        let err = handle_image_gc(&state_dir, &runtime, &image_service)
+            .await
+            .expect_err("GC must fail closed when container state is corrupt");
+        assert!(
+            err.to_string().contains("GC aborted"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[tokio::test]
+    async fn test_handle_image_gc_fails_closed_on_invalid_layer_digests() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().to_path_buf();
+        let runtime_dir = state_dir.join("runtime");
+        let c_dir = runtime_dir.join("bad-layers");
+        fs::create_dir_all(&c_dir).unwrap();
+
+        let mut annotations = std::collections::HashMap::new();
+        annotations.insert(
+            "tavik.image.layer_digests".to_string(),
+            "not-a-json-array".to_string(),
+        );
+        let state = tavik_runtime::ContainerState {
+            oci_version: "1.2.0".to_string(),
+            id: "bad-layers".to_string(),
+            status: tavik_runtime::ContainerStatus::Stopped,
+            pid: None,
+            bundle: temp.path().join("bundle"),
+            annotations,
+            created_at: chrono::Utc::now(),
+        };
+        fs::write(
+            c_dir.join("state.json"),
+            serde_json::to_string_pretty(&state).unwrap(),
+        )
+        .unwrap();
+
+        let runtime = ContainerExecutor::new(runtime_dir).unwrap();
+        let store = ContentStore::new(state_dir.join("store")).unwrap();
+        let image_service = ImageService::new(Arc::new(store));
+
+        let err = handle_image_gc(&state_dir, &runtime, &image_service)
+            .await
+            .expect_err("GC must fail closed when layer_digests annotation is invalid");
+        assert!(
+            err.to_string().contains("invalid layer_digests"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_handle_container_stop_rejects_invalid_annotation_signal() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime_dir = temp.path().join("runtime");
+        let c_dir = runtime_dir.join("bad-sig");
+        fs::create_dir_all(&c_dir).unwrap();
+
+        let mut annotations = std::collections::HashMap::new();
+        annotations.insert("tavik.stop_signal".to_string(), "SIGSTOP".to_string());
+        let state = tavik_runtime::ContainerState {
+            oci_version: "1.2.0".to_string(),
+            id: "bad-sig".to_string(),
+            status: tavik_runtime::ContainerStatus::Stopped,
+            pid: None,
+            bundle: temp.path().join("bundle"),
+            annotations,
+            created_at: chrono::Utc::now(),
+        };
+        fs::write(
+            c_dir.join("state.json"),
+            serde_json::to_string_pretty(&state).unwrap(),
+        )
+        .unwrap();
+
+        let runtime = ContainerExecutor::new(runtime_dir).unwrap();
+        let err = handle_container_stop(&runtime, "bad-sig", None, None)
+            .expect_err("stop must reject invalid tavik.stop_signal annotation");
+        assert!(
+            err.to_string().contains("Invalid stop signal"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_lifecycle_handlers_reject_malformed_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = ContainerExecutor::new(temp.path().join("runtime")).unwrap();
+        assert!(handle_container_stop(&runtime, "../escape", None, None).is_err());
+        assert!(handle_container_kill(&runtime, "a/b", "SIGTERM").is_err());
     }
 }

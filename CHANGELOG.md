@@ -7,7 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Image commands: `tavik pull`, `images`, `rmi`, `run`, `logs`, and `gc`; container commands: `tavik container ls` and `stop`.
+- Rootless containers: user namespaces, UID/GID mappings with subuid/subgid ranges, and delegated cgroups v2.
+- OverlayFS writable layer per container for `tavik run`, over a cached image root filesystem.
+- Image garbage collection that keeps blobs and cached root filesystems still used by images or containers.
+- OCI `mounts`: bind mounts and new filesystems such as `tmpfs`, with a standard set of device files when `/dev` is mounted fresh. Entries that cannot be applied are rejected.
+- `scripts/validate-rootful-arm64.sh` for running the root-only tests on Linux ARM64.
+
+### Changed
+- `container stop` uses the image's stop signal when none is given.
+- Unknown signals are rejected. Before this, they were silently sent as `SIGTERM`.
+- `container rm` and `run` report cleanup failures. If the runtime cannot clean up after a failed start, the bundle is kept for recovery.
+
+### Fixed
+- When a container cannot be created, the error now gives the reason. Before this, it only said that `tavikr init` had failed.
+- Containers now get the `/dev`, `/dev/pts`, `/dev/shm`, and `/sys` mounts listed in the default spec. Before this, the `mounts` list was ignored.
+- `tavik gc` stops without deleting anything if it cannot read the image list or any container's state.
+- `container ls` skips containers with unreadable state and logs a warning in the daemon.
+
 ### Security
+- `tavikr` now enforces `root.readonly`. Before this, the setting was accepted but ignored, and the container got a writable root filesystem.
+- The daemon validates container IDs on every container command, rejecting path separators, `..`, whitespace, and control characters.
 - `tavikr` now applies the OCI `linux.maskedPaths` and `linux.readonlyPaths` settings, and `tavikr spec` writes the same default lists as runc. `/proc/kcore`, `/proc/keys` and similar files are hidden; `/proc/sys`, `/proc/sysrq-trigger`, `/proc/bus`, `/proc/fs` and `/proc/irq` are read-only. Before this, the container saw a fully writable `/proc`.
 - Masked and read-only paths must be absolute and free of `..`; other values are rejected when the bundle is loaded.
 

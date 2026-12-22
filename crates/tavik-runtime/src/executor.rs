@@ -106,7 +106,25 @@ impl ContainerExecutor {
     }
 
     /// Lists all OCI containers present in `state_dir`, newest first.
+    ///
+    /// Fails if any container state is unreadable, so callers such as image GC never
+    /// act on an incomplete list. Use [`Self::list_readable`] for display.
     pub fn list(&self) -> Result<Vec<ContainerState>> {
+        self.list_with(Err)
+    }
+
+    /// Like [`Self::list`], but logs a warning and skips containers with unreadable state.
+    pub fn list_readable(&self) -> Result<Vec<ContainerState>> {
+        self.list_with(|e| {
+            warn!("Skipping container in listing: {}", e);
+            Ok(())
+        })
+    }
+
+    fn list_with(
+        &self,
+        on_unreadable: impl Fn(TavikError) -> Result<()>,
+    ) -> Result<Vec<ContainerState>> {
         let mut states = Vec::new();
         if !self.state_dir.exists() {
             return Ok(states);
@@ -124,8 +142,12 @@ impl ContainerExecutor {
                 continue;
             }
             if path.join("state.json").exists() {
-                if let Ok(state) = self.load_state(&name) {
-                    states.push(state);
+                match self.load_state(&name) {
+                    Ok(state) => states.push(state),
+                    Err(e) => on_unreadable(TavikError::Io(format!(
+                        "Failed to load state for container '{}': {}",
+                        name, e
+                    )))?,
                 }
             }
         }
@@ -1553,5 +1575,74 @@ mod tests {
         // Delete container
         executor.delete(container_id, false).unwrap();
         assert!(executor.load_state(container_id).is_err());
+    }
+
+    #[test]
+    fn test_list_fails_on_corrupt_state_json() {
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let bad_dir = state_dir.join("corrupt-container");
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(bad_dir.join("state.json"), "{not valid json").unwrap();
+
+        let executor = ContainerExecutor::new(state_dir).unwrap();
+        let err = executor
+            .list()
+            .expect_err("corrupt state.json must fail list()");
+        assert!(
+            err.to_string().contains("corrupt-container"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_list_readable_skips_corrupt_and_keeps_healthy() {
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let bad_dir = state_dir.join("corrupt-container");
+        let good_dir = state_dir.join("healthy");
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::create_dir_all(&good_dir).unwrap();
+        fs::write(bad_dir.join("state.json"), "{not valid json").unwrap();
+        let state = ContainerState {
+            oci_version: "1.2.0".to_string(),
+            id: "healthy".to_string(),
+            status: ContainerStatus::Stopped,
+            pid: None,
+            bundle: temp.path().join("bundle"),
+            annotations: Default::default(),
+            created_at: chrono::Utc::now(),
+        };
+        fs::write(
+            good_dir.join("state.json"),
+            serde_json::to_string(&state).unwrap(),
+        )
+        .unwrap();
+
+        let executor = ContainerExecutor::new(state_dir).unwrap();
+        let ids: Vec<_> = executor
+            .list_readable()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(ids, ["healthy"]);
+        assert!(executor.list().is_err());
+    }
+
+    #[test]
+    fn test_list_skips_hidden_and_deleting_dirs() {
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let hidden = state_dir.join(".staging");
+        let deleting = state_dir.join("old.deleting.123");
+        fs::create_dir_all(&hidden).unwrap();
+        fs::create_dir_all(&deleting).unwrap();
+        fs::write(hidden.join("state.json"), "{bad").unwrap();
+        fs::write(deleting.join("state.json"), "{bad").unwrap();
+
+        let executor = ContainerExecutor::new(state_dir).unwrap();
+        assert!(executor.list().unwrap().is_empty());
     }
 }

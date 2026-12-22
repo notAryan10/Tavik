@@ -1258,10 +1258,15 @@ impl ContainerExecutor {
             })?;
 
         if !status.success() {
-            return Err(TavikError::Execution(format!(
-                "tavikr init failed with exit status: {:?}",
-                status
-            )));
+            // Without a saved reason, init was killed or crashed before it could report one.
+            return Err(
+                crate::init::read_init_error(&self.container_dir(id)).unwrap_or_else(|| {
+                    TavikError::Execution(format!(
+                        "tavikr init failed without reporting a reason ({})",
+                        status
+                    ))
+                }),
+            );
         }
 
         self.load_state(id)
@@ -1575,6 +1580,17 @@ mod tests {
         // Delete container
         executor.delete(container_id, false).unwrap();
         assert!(executor.load_state(container_id).is_err());
+    }
+
+    #[test]
+    fn test_init_error_keeps_type_and_message() {
+        let temp = tempdir().unwrap();
+        assert!(crate::init::read_init_error(temp.path()).is_none());
+
+        let err = TavikError::Config("bad \"mount\"".to_string());
+        crate::init::record_init_error(temp.path(), &err);
+        let read = crate::init::read_init_error(temp.path()).unwrap();
+        assert!(matches!(read, TavikError::Config(m) if m == "bad \"mount\""));
     }
 
     #[test]

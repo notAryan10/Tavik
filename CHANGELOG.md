@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `container rm` and `run` report cleanup failures. If the runtime cannot clean up after a failed start, the bundle is kept for recovery.
 
 ### Fixed
+- When a container cannot be created, the error now gives the reason. Before this, it only said that `tavikr init` had failed.
 - Containers now get the `/dev`, `/dev/pts`, `/dev/shm`, and `/sys` mounts listed in the default spec. Before this, the `mounts` list was ignored.
 - `tavik gc` stops without deleting anything if it cannot read the image list or any container's state.
 - `container ls` skips containers with unreadable state and logs a warning in the daemon.

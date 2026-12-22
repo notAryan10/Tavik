@@ -38,6 +38,8 @@
 - [ ] Rootless failure-recovery tests on Linux ARM64.
 - [x] OCI `maskedPaths`/`readonlyPaths` hardening.
 - [x] Read-only rootfs (`root.readonly`).
+- [x] OCI `mounts` (bind, `tmpfs`, `devpts`, `sysfs`) and default `/dev` device files.
+- [ ] Shared and slave mount propagation.
 
 ## Phase 4: Image & Storage Engine (In Progress)
 - [x] OCI Image Specification v1.1 config parsing, UID/GID/volume resolution (`tavik-image`).

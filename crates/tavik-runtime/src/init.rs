@@ -1894,11 +1894,11 @@ fn remount_root_readonly() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Hides `path`: a file is covered with the host `/dev/null` at `dev_null_src`,
+/// Hides `path`: a file is covered with `dev_null`, a detached clone of the host's,
 /// a directory with an empty read-only tmpfs. A path the container does not have
 /// is skipped, as in runc.
 #[cfg(target_os = "linux")]
-fn mask_path(path: &str, dev_null_src: &str) -> std::result::Result<(), String> {
+fn mask_path(path: &str, dev_null: &std::os::fd::OwnedFd) -> std::result::Result<(), String> {
     use std::ffi::CString;
     let c_path = CString::new(path).map_err(|_| format!("Invalid masked path {:?}", path))?;
     let meta = match fs::symlink_metadata(path) {
@@ -1931,21 +1931,8 @@ fn mask_path(path: &str, dev_null_src: &str) -> std::result::Result<(), String> 
                 ));
             }
         } else {
-            let c_null = CString::new(dev_null_src).unwrap();
-            if libc::mount(
-                c_null.as_ptr(),
-                c_path.as_ptr(),
-                std::ptr::null(),
-                libc::MS_BIND,
-                std::ptr::null(),
-            ) != 0
-            {
-                return Err(format!(
-                    "Failed to mask {}: {}",
-                    path,
-                    std::io::Error::last_os_error()
-                ));
-            }
+            crate::mounts::attach_file(dev_null, path)
+                .map_err(|e| format!("Failed to mask {}: {}", path, e))?;
         }
     }
     Ok(())
@@ -2278,6 +2265,26 @@ fn run_container_init_child(
         }
     }
 
+    // Build the spec's mounts, and one /dev/null per masked path, while the host is visible.
+    let prepared_mounts = match crate::mounts::PreparedMounts::prepare(
+        &spec.mounts,
+        bundle,
+        &container_dir.join("mount-staging"),
+    ) {
+        Ok(m) => m,
+        Err(e) => write_ready_error_and_exit(safe_ready_fd, &e),
+    };
+    let mut masks = Vec::new();
+    for path in spec.linux.iter().flat_map(|l| &l.masked_paths) {
+        match crate::mounts::clone_tree(Path::new("/dev/null"), false) {
+            Ok(dev_null) => masks.push((path, dev_null)),
+            Err(e) => write_ready_error_and_exit(
+                safe_ready_fd,
+                &format!("Failed to open host /dev/null: {}", e),
+            ),
+        }
+    }
+
     // pivot_root
     let old_root_rel = ".pivot_root";
     let old_root_path = rootfs_path.join(old_root_rel);
@@ -2308,17 +2315,6 @@ fn run_container_init_child(
         }
     }
 
-    // Apply masked/read-only paths while host /dev/null is still reachable at /.pivot_root/dev/null.
-    // Paths resolve inside the new root from here on, and mask_path refuses symlinks.
-    let host_dev_null = format!("/{}/dev/null", old_root_rel);
-    if let Some(linux) = &spec.linux {
-        for path in &linux.masked_paths {
-            if let Err(e) = mask_path(path, &host_dev_null) {
-                write_ready_error_and_exit(safe_ready_fd, &e);
-            }
-        }
-    }
-
     unsafe {
         // Unmount old root
         let old_root_unmount = CString::new(format!("/{}", old_root_rel)).unwrap();
@@ -2332,6 +2328,17 @@ fn run_container_init_child(
             );
         }
         let _ = libc::rmdir(old_root_unmount.as_ptr());
+    }
+
+    // The host is unreachable from here on, so every path resolves inside the container.
+    // Masks come after the mounts, which would otherwise cover them (e.g. /sys/firmware).
+    if let Err(e) = prepared_mounts.attach() {
+        write_ready_error_and_exit(safe_ready_fd, &e);
+    }
+    for (path, dev_null) in &masks {
+        if let Err(e) = mask_path(path, dev_null) {
+            write_ready_error_and_exit(safe_ready_fd, &e);
+        }
     }
 
     if let Some(linux) = &spec.linux {

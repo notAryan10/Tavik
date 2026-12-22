@@ -4,7 +4,7 @@ mod linux_rootless_tests {
     use std::path::Path;
     use std::time::{Duration, Instant};
     use tavik_runtime::spec::{
-        Linux, LinuxIdMapping, LinuxNamespace, LinuxNamespaceType, Process, Root, User,
+        Linux, LinuxIdMapping, LinuxNamespace, LinuxNamespaceType, Mount, Process, Root, User,
     };
     use tavik_runtime::{ContainerExecutor, ContainerStatus, Spec};
     use tempfile::tempdir;
@@ -246,6 +246,160 @@ mod linux_rootless_tests {
         assert!(stderr.contains("Read-only file system"), "stderr: {stderr}");
         assert!(!rootfs.join("tmp/written").exists());
         executor.delete(id, false).unwrap();
+    }
+
+    /// Spec for a shell script run as container root, mapped to the current user only.
+    fn single_id_script_spec(script: &str) -> Spec {
+        let map = |host_id| {
+            vec![LinuxIdMapping {
+                container_id: 0,
+                host_id,
+                size: 1,
+            }]
+        };
+        base_rootless_spec(
+            map(unsafe { libc::geteuid() }),
+            map(unsafe { libc::getegid() }),
+            User {
+                uid: 0,
+                gid: 0,
+                additional_gids: vec![],
+            },
+            ["/bin/busybox", "sh", "-c", script]
+                .map(String::from)
+                .to_vec(),
+        )
+    }
+
+    fn bind(source: &Path, destination: &str, options: &[&str]) -> Mount {
+        Mount {
+            destination: destination.to_string(),
+            source: Some(source.to_str().unwrap().to_string()),
+            mount_type: Some("bind".to_string()),
+            options: options.iter().map(|o| o.to_string()).collect(),
+        }
+    }
+
+    fn write_spec(bundle_dir: &Path, spec: &Spec) {
+        fs::write(
+            bundle_dir.join("config.json"),
+            serde_json::to_string_pretty(spec).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_rootless_mounts_are_applied() {
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("Skipping unprivileged mounts test (running as root)");
+            return;
+        }
+
+        let temp = tempdir().unwrap();
+        let bundle_dir = temp.path().join("bundle");
+        let rootfs = copy_busybox_rootfs(&bundle_dir);
+        let shared = temp.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::write(shared.join("hello"), "from-host\n").unwrap();
+
+        let mut spec = single_id_script_spec(
+            "/bin/busybox cat /data/ro/hello /data/file; \
+             echo x > /data/ro/blocked || echo ro-blocked; \
+             echo out > /data/rw/written && echo rw-ok; \
+             echo x > /tmp/scratch && echo tmp-ok; \
+             echo x > /blocked || echo root-blocked; \
+             echo x > /dev/null && echo null-ok; \
+             test -c /dev/urandom && test -d /dev/shm && test -e /dev/ptmx && echo dev-ok; \
+             test -d /sys/class && echo sys-ok; \
+             /bin/busybox ls -A / | /bin/busybox grep pivot; echo done",
+        );
+        spec.root.as_mut().unwrap().readonly = true;
+        spec.mounts = Spec::default_linux().mounts;
+        spec.mounts.extend([
+            Mount {
+                destination: "/tmp".to_string(),
+                source: None,
+                mount_type: Some("tmpfs".to_string()),
+                options: vec!["nosuid".to_string(), "size=64k".to_string()],
+            },
+            bind(&shared, "/data/ro", &["rbind", "ro"]),
+            bind(&shared, "/data/rw", &["bind", "nosuid"]),
+            bind(&shared.join("hello"), "/data/file", &[]),
+        ]);
+        write_spec(&bundle_dir, &spec);
+
+        let executor = ContainerExecutor::new(temp.path().join("state")).unwrap();
+        let id = "rootless-mounts-01";
+        executor.create(id, &bundle_dir).unwrap();
+        executor.start(id).unwrap();
+        wait_stopped(&executor, id);
+
+        let (stdout, stderr) = executor.logs(id).unwrap();
+        assert_eq!(
+            stdout.lines().collect::<Vec<_>>(),
+            [
+                "from-host",
+                "from-host",
+                "ro-blocked",
+                "rw-ok",
+                "tmp-ok",
+                "root-blocked",
+                "null-ok",
+                "dev-ok",
+                "sys-ok",
+                "done"
+            ],
+            "stderr: {stderr}"
+        );
+        assert_eq!(fs::read_to_string(shared.join("written")).unwrap(), "out\n");
+        assert!(!shared.join("blocked").exists());
+        assert!(!rootfs.join("tmp/scratch").exists());
+        executor.delete(id, false).unwrap();
+    }
+
+    #[test]
+    fn test_rootless_mount_destination_cannot_escape_rootfs() {
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("Skipping unprivileged mount escape test (running as root)");
+            return;
+        }
+
+        let temp = tempdir().unwrap();
+        let host_dir = temp.path().join("host");
+        fs::create_dir(&host_dir).unwrap();
+        let host = host_dir.to_str().unwrap();
+
+        for (n, (link_target, destination)) in [
+            (format!("/.pivot_root{host}"), "/link/evil"),
+            (host.to_string(), "/link/evil"),
+            ("/proc/self/root".to_string(), "/link/evil"),
+            ("/proc/sys".to_string(), "/link"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bundle_dir = temp.path().join(format!("bundle-{n}"));
+            let rootfs = copy_busybox_rootfs(&bundle_dir);
+            std::os::unix::fs::symlink(&link_target, rootfs.join("link")).unwrap();
+            let mut spec = single_id_script_spec("true");
+            spec.mounts = vec![Mount {
+                destination: destination.to_string(),
+                source: None,
+                mount_type: Some("tmpfs".to_string()),
+                options: vec![],
+            }];
+            write_spec(&bundle_dir, &spec);
+
+            let executor = ContainerExecutor::new(temp.path().join("state")).unwrap();
+            let err = executor
+                .create(&format!("rootless-escape-{n}"), &bundle_dir)
+                .expect_err(&format!("mount through link to {link_target} must fail"));
+            assert!(
+                err.to_string().contains("Failed to mount /link"),
+                "unexpected error for {link_target}: {err}"
+            );
+            assert_eq!(fs::read_dir(&host_dir).unwrap().count(), 0);
+        }
     }
 
     #[test]

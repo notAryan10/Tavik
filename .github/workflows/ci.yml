@@ -79,7 +79,7 @@ jobs:
       - name: Report privileged tests delegated to rootful local VM suite
         run: |
           echo "=== Privileged tests delegated to rootful Linux ARM64 local VM suite ==="
-          echo "The following 43 tests require root privileges (PID/mount namespaces, cgroups v2, or capabilities):"
+          echo "The following 45 tests require root privileges (PID/mount namespaces, cgroups v2, or capabilities):"
           echo "  - tavik-runtime (1, #[ignore]):"
           echo "      executor::tests::test_executor_create_state_and_delete"
           echo "  - tavik-cgroups (1):"
@@ -90,10 +90,12 @@ jobs:
           echo "  - tavik-core (2, image_service_test):"
           echo "      test_create_and_run_container_linux_e2e"
           echo "      test_invalid_working_directory_fails_linux"
-          echo "  - tavik-integration-tests (37, oci_runtime_test):"
+          echo "  - tavik-integration-tests (39, oci_runtime_test):"
           echo "      test_oci_bundle_validation_and_executor"
           echo "      test_daemon_oci_container_ipc"
           echo "      test_linux_container_pid_namespace_and_lifecycle"
+          echo "      test_proc_masked_and_readonly_paths"
+          echo "      test_readonly_rootfs"
           echo "      test_cgroups_pids_limit"
           echo "      test_cgroups_memory_accounting"
           echo "      test_capabilities_dropping"

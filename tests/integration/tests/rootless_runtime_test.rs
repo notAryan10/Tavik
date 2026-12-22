@@ -194,6 +194,61 @@ mod linux_rootless_tests {
     }
 
     #[test]
+    fn test_rootless_readonly_rootfs() {
+        let euid = unsafe { libc::geteuid() };
+        let egid = unsafe { libc::getegid() };
+        if euid == 0 {
+            eprintln!("Skipping unprivileged read-only rootfs test (running as root)");
+            return;
+        }
+
+        let temp = tempdir().unwrap();
+        let bundle_dir = temp.path().join("bundle");
+        let rootfs = copy_busybox_rootfs(&bundle_dir);
+        let map = |host_id| {
+            vec![LinuxIdMapping {
+                container_id: 0,
+                host_id,
+                size: 1,
+            }]
+        };
+        let mut spec = base_rootless_spec(
+            map(euid),
+            map(egid),
+            User {
+                uid: 0,
+                gid: 0,
+                additional_gids: vec![],
+            },
+            vec![
+                "/bin/busybox".to_string(),
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo x > /tmp/written; test -r /proc/self/status && echo proc-ok; echo done"
+                    .to_string(),
+            ],
+        );
+        spec.root.as_mut().unwrap().readonly = true;
+        fs::write(
+            bundle_dir.join("config.json"),
+            serde_json::to_string_pretty(&spec).unwrap(),
+        )
+        .unwrap();
+
+        let executor = ContainerExecutor::new(temp.path().join("state")).unwrap();
+        let id = "rootless-readonly-01";
+        executor.create(id, &bundle_dir).unwrap();
+        executor.start(id).unwrap();
+        wait_stopped(&executor, id);
+
+        let (stdout, stderr) = executor.logs(id).unwrap();
+        assert_eq!(stdout, "proc-ok\ndone\n", "stderr: {stderr}");
+        assert!(stderr.contains("Read-only file system"), "stderr: {stderr}");
+        assert!(!rootfs.join("tmp/written").exists());
+        executor.delete(id, false).unwrap();
+    }
+
+    #[test]
     fn test_rootless_single_id_rejects_additional_gids() {
         let euid = unsafe { libc::geteuid() };
         let egid = unsafe { libc::getegid() };

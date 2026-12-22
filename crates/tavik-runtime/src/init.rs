@@ -1860,6 +1860,40 @@ fn make_path_readonly(path: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// Remounts the container root read-only. Mounts below it, such as `/proc`, keep
+/// their own flags. The root's current nosuid/nodev/noexec flags are carried over:
+/// inside a user namespace the kernel refuses a remount that drops them.
+#[cfg(target_os = "linux")]
+fn remount_root_readonly() -> std::io::Result<()> {
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c"/".as_ptr(), &mut st) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY;
+        for (st_flag, ms_flag) in [
+            (libc::ST_NOSUID, libc::MS_NOSUID),
+            (libc::ST_NODEV, libc::MS_NODEV),
+            (libc::ST_NOEXEC, libc::MS_NOEXEC),
+        ] {
+            if st.f_flag & st_flag != 0 {
+                flags |= ms_flag;
+            }
+        }
+        if libc::mount(
+            std::ptr::null(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            flags,
+            std::ptr::null(),
+        ) != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Hides `path`: a file is covered with the host `/dev/null` at `dev_null_src`,
 /// a directory with an empty read-only tmpfs. A path the container does not have
 /// is skipped, as in runc.
@@ -2305,6 +2339,16 @@ fn run_container_init_child(
             if let Err(e) = make_path_readonly(path) {
                 write_ready_error_and_exit(safe_ready_fd, &e);
             }
+        }
+    }
+
+    // Last step of filesystem setup: everything above may still write to the root.
+    if root.readonly {
+        if let Err(e) = remount_root_readonly() {
+            write_ready_error_and_exit(
+                safe_ready_fd,
+                &format!("Failed to remount root filesystem read-only: {}", e),
+            );
         }
     }
 

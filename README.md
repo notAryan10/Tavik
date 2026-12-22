@@ -253,6 +253,7 @@ Implemented:
 - OCI container runtime (`tavikr`) with dedicated single-threaded `init` trampoline, PID/mount/UTS/IPC/net namespaces, `pivot_root`, `/proc` mount, `close_range`, FIFO `create`→`start` sync, `pidfd` supervision/termination, durable cgroup ownership, and stale-socket/failure recovery.
 - Rootless execution with user namespaces, subuid/subgid mappings, and delegated cgroups v2.
 - OCI `maskedPaths` and `readonlyPaths` protection for `/proc`, and read-only root filesystems (`root.readonly`).
+- OCI `mounts`: bind mounts, `tmpfs` and other filesystems, and a standard `/dev`. Shared and slave propagation are not supported.
 - OverlayFS writable layers for `tavik run`, and image garbage collection that keeps data still used by containers. These do not have automated Linux tests yet.
 - cgroups v2 manager (`cpu`, `memory`, `pids`, `cgroup.kill` with `pidfd` fallback).
 - Linux capabilities (dynamic `cap_last_cap`), `PR_SET_NO_NEW_PRIVS`, and seccomp BPF compilation/installation (`aarch64` / `x86_64`).

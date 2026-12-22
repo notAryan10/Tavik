@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rootless containers: user namespaces, UID/GID mappings with subuid/subgid ranges, and delegated cgroups v2.
 - OverlayFS writable layer per container for `tavik run`, over a cached image root filesystem.
 - Image garbage collection that keeps blobs and cached root filesystems still used by images or containers.
+- OCI `mounts`: bind mounts and new filesystems such as `tmpfs`, with a standard set of device files when `/dev` is mounted fresh. Entries that cannot be applied are rejected.
 - `scripts/validate-rootful-arm64.sh` for running the root-only tests on Linux ARM64.
 
 ### Changed
@@ -20,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `container rm` and `run` report cleanup failures. If the runtime cannot clean up after a failed start, the bundle is kept for recovery.
 
 ### Fixed
+- Containers now get the `/dev`, `/dev/pts`, `/dev/shm`, and `/sys` mounts listed in the default spec. Before this, the `mounts` list was ignored.
 - `tavik gc` stops without deleting anything if it cannot read the image list or any container's state.
 - `container ls` skips containers with unreadable state and logs a warning in the daemon.
 

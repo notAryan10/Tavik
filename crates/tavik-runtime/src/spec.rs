@@ -273,6 +273,10 @@ impl Spec {
             }
         }
 
+        for mount in &self.mounts {
+            crate::mounts::validate(mount)?;
+        }
+
         // Validate rootfs directory existence
         if let Some(root) = &self.root {
             let rootfs_path = if Path::new(&root.path).is_absolute() {
@@ -441,15 +445,15 @@ impl Spec {
     }
 }
 
-/// Masked and read-only paths must be absolute and must not climb out with `..`.
-fn validate_container_path(path: &str) -> Result<()> {
+/// Mount destinations, masked paths and read-only paths must be absolute and must not climb out with `..`.
+pub(crate) fn validate_container_path(path: &str) -> Result<()> {
     let p = Path::new(path);
     if !p.is_absolute()
         || p.components().any(|c| c == std::path::Component::ParentDir)
         || p == Path::new("/")
     {
         return Err(TavikError::Config(format!(
-            "Masked and read-only paths must be absolute, below / and free of '..': {:?}",
+            "Container paths must be absolute, below / and free of '..': {:?}",
             path
         )));
     }

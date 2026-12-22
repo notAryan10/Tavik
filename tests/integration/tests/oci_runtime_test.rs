@@ -288,6 +288,64 @@ fn test_proc_masked_and_readonly_paths() {
 }
 
 #[test]
+fn test_readonly_rootfs() {
+    #[cfg(target_os = "linux")]
+    {
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("Skipping rootful read-only rootfs test (requires root)");
+            return;
+        }
+
+        let temp = tempdir().unwrap();
+        let bundle_dir = temp.path().join("bundle");
+        let rootfs = bundle_dir.join("rootfs");
+        fs::create_dir_all(rootfs.join("bin")).unwrap();
+        let busybox = ["/usr/bin/busybox", "/bin/busybox"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .expect("busybox not found on host");
+        fs::copy(busybox, rootfs.join("bin/busybox")).unwrap();
+
+        let mut spec = Spec::default_linux();
+        spec.root.as_mut().unwrap().readonly = true;
+        spec.process.as_mut().unwrap().args = vec![
+            "/bin/busybox".to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            "echo x > /written; test -r /proc/self/status && echo proc-ok; echo done".to_string(),
+        ];
+        fs::write(
+            bundle_dir.join("config.json"),
+            serde_json::to_string_pretty(&spec).unwrap(),
+        )
+        .unwrap();
+
+        let executor = ContainerExecutor::new(temp.path().join("state")).unwrap();
+        let id = "test-readonly-root-01";
+        executor.create(id, &bundle_dir).unwrap();
+        executor.start(id).unwrap();
+
+        let mut logs = (String::new(), String::new());
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(50));
+            logs = executor.logs(id).unwrap();
+            if logs.0.contains("done") {
+                break;
+            }
+        }
+        let _ = executor.delete(id, true);
+
+        assert_eq!(logs.0, "proc-ok\ndone\n", "stderr: {}", logs.1);
+        assert!(
+            logs.1.contains("Read-only file system"),
+            "stderr: {}",
+            logs.1
+        );
+        assert!(!rootfs.join("written").exists());
+    }
+}
+
+#[test]
 fn test_cgroups_pids_limit() {
     #[cfg(target_os = "linux")]
     {

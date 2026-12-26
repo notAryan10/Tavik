@@ -860,7 +860,7 @@ mod linux_rootless_tests {
         // Delete container A and its bundle before starting container B.
         // Linux OverlayFS creates `work/work` with mode 0o000; relax perms before rootless removal.
         executor.delete(id_a, false).unwrap();
-        relax_dir_perms(&bundle_a.join("work"));
+        relax_dir_perms(&bundle_a.join("work")).unwrap();
         fs::remove_dir_all(&bundle_a).unwrap();
 
         executor.create(id_b, &bundle_b).unwrap();
@@ -892,23 +892,236 @@ mod linux_rootless_tests {
         );
 
         executor.delete(id_b, false).unwrap();
-        relax_dir_perms(&bundle_b.join("work"));
+        relax_dir_perms(&bundle_b.join("work")).unwrap();
     }
 
-    fn relax_dir_perms(dir: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::symlink_metadata(dir) {
-            if meta.file_type().is_dir() {
-                let mode = meta.permissions().mode();
-                if mode & 0o700 != 0o700 {
-                    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700));
-                }
-                if let Ok(entries) = fs::read_dir(dir) {
-                    for entry in entries.flatten() {
-                        relax_dir_perms(&entry.path());
-                    }
-                }
-            }
+    #[test]
+    fn test_rootless_stale_control_socket_recovery_and_force_delete() {
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let bundle_dir = temp.path().join("bundle");
+        let _rootfs = copy_busybox_rootfs(&bundle_dir);
+
+        let euid = unsafe { libc::geteuid() };
+        let egid = unsafe { libc::getegid() };
+        let spec = base_rootless_spec(
+            vec![LinuxIdMapping {
+                container_id: 0,
+                host_id: euid,
+                size: 1,
+            }],
+            vec![LinuxIdMapping {
+                container_id: 0,
+                host_id: egid,
+                size: 1,
+            }],
+            User {
+                uid: 0,
+                gid: 0,
+                additional_gids: vec![],
+            },
+            vec![
+                "/bin/busybox".to_string(),
+                "sleep".to_string(),
+                "30".to_string(),
+            ],
+        );
+        fs::write(
+            bundle_dir.join("config.json"),
+            serde_json::to_string_pretty(&spec).unwrap(),
+        )
+        .unwrap();
+
+        let executor = ContainerExecutor::new(state_dir.clone()).unwrap();
+        let id = "rootless-stale-sock";
+        executor.create(id, &bundle_dir).unwrap();
+
+        // Replace control.sock with a dead bound Unix socket (no active listener).
+        let sock_path = executor.container_dir(id).join("control.sock");
+        let _ = fs::remove_file(&sock_path);
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        drop(listener);
+        assert!(sock_path.exists());
+
+        // Force delete must recover cleanly from the stale control socket.
+        executor.delete(id, true).unwrap();
+        assert!(!executor.container_dir(id).exists());
+        assert!(executor.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_rootless_daemon_restart_reloads_and_stops_container() {
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let bundle_dir = temp.path().join("bundle");
+        let _rootfs = copy_busybox_rootfs(&bundle_dir);
+
+        let euid = unsafe { libc::geteuid() };
+        let egid = unsafe { libc::getegid() };
+        let spec = base_rootless_spec(
+            vec![LinuxIdMapping {
+                container_id: 0,
+                host_id: euid,
+                size: 1,
+            }],
+            vec![LinuxIdMapping {
+                container_id: 0,
+                host_id: egid,
+                size: 1,
+            }],
+            User {
+                uid: 0,
+                gid: 0,
+                additional_gids: vec![],
+            },
+            vec![
+                "/bin/busybox".to_string(),
+                "sleep".to_string(),
+                "30".to_string(),
+            ],
+        );
+        fs::write(
+            bundle_dir.join("config.json"),
+            serde_json::to_string_pretty(&spec).unwrap(),
+        )
+        .unwrap();
+
+        let id = "rootless-restart-01";
+        let initial_pid = {
+            let executor1 = ContainerExecutor::new(state_dir.clone()).unwrap();
+            executor1.create(id, &bundle_dir).unwrap();
+            let started = executor1.start(id).unwrap();
+            assert_eq!(started.status, ContainerStatus::Running);
+            started.pid
+        };
+
+        // Simulate daemon restart by constructing a fresh executor over the same state_dir.
+        let executor2 = ContainerExecutor::new(state_dir).unwrap();
+        let listed = executor2.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, id);
+        assert_eq!(listed[0].status, ContainerStatus::Running);
+        assert_eq!(listed[0].pid, initial_pid);
+
+        let stopped = executor2
+            .stop(id, Some(15), Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(stopped.status, ContainerStatus::Stopped);
+
+        executor2.delete(id, false).unwrap();
+        assert!(executor2.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_rootless_overlayfs_state_retained_and_delete_retry() {
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let lower_bundle = temp.path().join("lower_bundle");
+        let lower_dir = copy_busybox_rootfs(&lower_bundle);
+        fs::write(lower_dir.join("base.txt"), "base-data\n").unwrap();
+
+        let bundle_dir = temp.path().join("overlay-bundle");
+        let rootfs = bundle_dir.join("rootfs");
+        let upper = bundle_dir.join("upper");
+        let work = bundle_dir.join("work");
+        fs::create_dir_all(&rootfs).unwrap();
+        fs::create_dir_all(&upper).unwrap();
+        fs::create_dir_all(&work).unwrap();
+
+        let euid = unsafe { libc::geteuid() };
+        let egid = unsafe { libc::getegid() };
+        let mut spec = base_rootless_spec(
+            vec![LinuxIdMapping {
+                container_id: 0,
+                host_id: euid,
+                size: 1,
+            }],
+            vec![LinuxIdMapping {
+                container_id: 0,
+                host_id: egid,
+                size: 1,
+            }],
+            User {
+                uid: 0,
+                gid: 0,
+                additional_gids: vec![],
+            },
+            vec![
+                "/bin/busybox".to_string(),
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo retained-value > /persisted.txt".to_string(),
+            ],
+        );
+        spec.annotations.insert(
+            "tavik.overlay.lowerdir".to_string(),
+            lower_dir.to_string_lossy().into_owned(),
+        );
+        spec.annotations.insert(
+            "tavik.overlay.upperdir".to_string(),
+            upper.to_string_lossy().into_owned(),
+        );
+        spec.annotations.insert(
+            "tavik.overlay.workdir".to_string(),
+            work.to_string_lossy().into_owned(),
+        );
+        fs::write(
+            bundle_dir.join("config.json"),
+            serde_json::to_string_pretty(&spec).unwrap(),
+        )
+        .unwrap();
+
+        let id = "rootless-overlay-retain";
+        {
+            let executor1 = ContainerExecutor::new(state_dir.clone()).unwrap();
+            executor1.create(id, &bundle_dir).unwrap();
+            executor1.start(id).unwrap();
+            wait_stopped(&executor1, id);
         }
+
+        // Fresh executor sees retained stopped state and untouched lowerdir.
+        let executor2 = ContainerExecutor::new(state_dir).unwrap();
+        let state = executor2.load_state(id).unwrap();
+        assert_eq!(state.status, ContainerStatus::Stopped);
+        assert_eq!(
+            fs::read_to_string(upper.join("persisted.txt"))
+                .unwrap()
+                .trim(),
+            "retained-value"
+        );
+        assert!(!lower_dir.join("persisted.txt").exists());
+        assert_eq!(
+            fs::read_to_string(lower_dir.join("base.txt"))
+                .unwrap()
+                .trim(),
+            "base-data"
+        );
+
+        // First delete succeeds; repeated delete fails cleanly (no panic, no leftover state).
+        executor2.delete(id, false).unwrap();
+        assert!(
+            executor2.delete(id, false).is_err(),
+            "repeated delete of removed container should return an error"
+        );
+        assert!(executor2.list().unwrap().is_empty());
+
+        relax_dir_perms(&work).unwrap();
+        fs::remove_dir_all(&bundle_dir).unwrap();
+    }
+
+    fn relax_dir_perms(dir: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(dir)?;
+        if !meta.file_type().is_dir() {
+            return Ok(());
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700))?;
+        }
+        for entry in fs::read_dir(dir)? {
+            relax_dir_perms(&entry?.path())?;
+        }
+        Ok(())
     }
 }

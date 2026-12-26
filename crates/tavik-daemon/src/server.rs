@@ -682,29 +682,63 @@ fn remove_managed_bundle(bundle_dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let work_dir = bundle_dir.join("work");
-        if work_dir.is_dir() {
-            relax_dir_perms_for_removal(&work_dir);
+        match fs::symlink_metadata(&work_dir) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                relax_dir_perms_for_removal(&work_dir)?;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!("Failed to stat OverlayFS workdir {:?}: {}", work_dir, e),
+                ));
+            }
         }
     }
     fs::remove_dir_all(bundle_dir)
 }
 
 #[cfg(unix)]
-fn relax_dir_perms_for_removal(dir: &Path) {
+fn relax_dir_perms_for_removal(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = fs::symlink_metadata(dir) {
-        if meta.file_type().is_dir() {
-            let mode = meta.permissions().mode();
-            if mode & 0o700 != 0o700 {
-                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700));
-            }
-            if let Ok(entries) = fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    relax_dir_perms_for_removal(&entry.path());
-                }
-            }
-        }
+    let meta = fs::symlink_metadata(dir).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("Failed to stat directory {:?} for removal: {}", dir, e),
+        )
+    })?;
+    if !meta.file_type().is_dir() {
+        return Ok(());
     }
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700)).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "Failed to relax permissions on {:?} (mode {:o}) for removal: {}",
+                    dir, mode, e
+                ),
+            )
+        })?;
+    }
+    let entries = fs::read_dir(dir).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("Failed to read directory {:?} for removal: {}", dir, e),
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("Failed to iterate directory {:?} for removal: {}", dir, e),
+            )
+        })?;
+        relax_dir_perms_for_removal(&entry.path())?;
+    }
+    Ok(())
 }
 
 fn finish_failed_create(
@@ -954,5 +988,20 @@ mod tests {
             "bundle should be removed when no recovery metadata remains"
         );
         assert!(err.to_string().contains("bad spec"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_remove_managed_bundle_handles_unreadable_workdir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let bundle_dir = temp.path().join("bundle");
+        let nested_work = bundle_dir.join("work").join("work");
+        fs::create_dir_all(&nested_work).unwrap();
+        fs::set_permissions(&nested_work, fs::Permissions::from_mode(0o000)).unwrap();
+
+        remove_managed_bundle(&bundle_dir).expect("remove_managed_bundle must clear 0o000 workdir");
+        assert!(!bundle_dir.exists());
     }
 }

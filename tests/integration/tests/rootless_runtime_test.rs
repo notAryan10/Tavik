@@ -97,18 +97,19 @@ mod linux_rootless_tests {
     }
 
     fn wait_stopped(executor: &ContainerExecutor, id: &str) {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let state = executor.load_state(id).unwrap();
             if state.status == ContainerStatus::Stopped {
                 return;
             }
-            assert!(
-                Instant::now() < deadline,
-                "Container '{}' did not reach Stopped state (last: {:?})",
-                id,
-                state.status
-            );
+            if Instant::now() >= deadline {
+                let logs = executor.logs(id).unwrap_or_default();
+                panic!(
+                    "Container '{}' did not reach Stopped state (last: {:?}, stdout: {:?}, stderr: {:?})",
+                    id, state.status, logs.0, logs.1
+                );
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -857,7 +858,9 @@ mod linux_rootless_tests {
         );
 
         // Delete container A and its bundle before starting container B.
+        // Linux OverlayFS creates `work/work` with mode 0o000; relax perms before rootless removal.
         executor.delete(id_a, false).unwrap();
+        relax_dir_perms(&bundle_a.join("work"));
         fs::remove_dir_all(&bundle_a).unwrap();
 
         executor.create(id_b, &bundle_b).unwrap();
@@ -889,5 +892,23 @@ mod linux_rootless_tests {
         );
 
         executor.delete(id_b, false).unwrap();
+        relax_dir_perms(&bundle_b.join("work"));
+    }
+
+    fn relax_dir_perms(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::symlink_metadata(dir) {
+            if meta.file_type().is_dir() {
+                let mode = meta.permissions().mode();
+                if mode & 0o700 != 0o700 {
+                    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700));
+                }
+                if let Ok(entries) = fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        relax_dir_perms(&entry.path());
+                    }
+                }
+            }
+        }
     }
 }

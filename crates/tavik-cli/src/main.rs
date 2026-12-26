@@ -50,9 +50,9 @@ enum Commands {
     /// List supervised workloads
     Ps,
 
-    /// Inspect a workload by ID
+    /// Inspect an OCI container or supervised workload by ID
     Inspect {
-        /// Workload identifier
+        /// Container or workload identifier
         id: String,
     },
 
@@ -108,6 +108,10 @@ enum Commands {
 
     /// Fetch captured stdout/stderr logs of an OCI container
     Logs {
+        /// Follow log output until the container stops
+        #[arg(short, long)]
+        follow: bool,
+
         /// Container ID
         container_id: String,
     },
@@ -169,6 +173,9 @@ enum ContainerCommands {
 
     /// Query the status/state of an OCI container
     State { container_id: String },
+
+    /// Inspect an OCI container's state JSON
+    Inspect { container_id: String },
 
     /// Send a signal to an OCI container
     Kill {
@@ -322,8 +329,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Inspect { id } => {
             let client = Client::new(socket_path);
-            let info = client.process_inspect(id).await?;
-            println!("{}", serde_json::to_string_pretty(&info)?);
+            match client.container_state(id.clone()).await {
+                Ok(state) => println!("{}", serde_json::to_string_pretty(&state)?),
+                Err(tavik_common::error::TavikError::NotFound(_)) => {
+                    let info = client.process_inspect(id).await?;
+                    println!("{}", serde_json::to_string_pretty(&info)?);
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
         Commands::Stop { id, signal } => {
             let client = Client::new(socket_path);
@@ -399,14 +412,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 report.removed_blobs, report.reclaimed_bytes, report.kept_blobs
             );
         }
-        Commands::Logs { container_id } => {
+        Commands::Logs {
+            follow,
+            container_id,
+        } => {
             let client = Client::new(socket_path);
-            let logs = client.container_logs(container_id).await?;
-            if !logs.stdout.is_empty() {
-                print!("{}", logs.stdout);
-            }
-            if !logs.stderr.is_empty() {
-                eprint!("{}", logs.stderr);
+            let mut stdout_len = 0usize;
+            let mut stderr_len = 0usize;
+
+            loop {
+                let logs = client.container_logs(container_id.clone()).await?;
+                let out_chunk = next_log_chunk(&logs.stdout, &mut stdout_len);
+                let err_chunk = next_log_chunk(&logs.stderr, &mut stderr_len);
+                if !out_chunk.is_empty() {
+                    print!("{}", out_chunk);
+                    std::io::Write::flush(&mut std::io::stdout())?;
+                }
+                if !err_chunk.is_empty() {
+                    eprint!("{}", err_chunk);
+                    std::io::Write::flush(&mut std::io::stderr())?;
+                }
+
+                if !follow {
+                    break;
+                }
+
+                let state = client.container_state(container_id.clone()).await?;
+                let status = state.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                if status == "stopped" {
+                    // One final read to flush any output written right before exit.
+                    let final_logs = client.container_logs(container_id).await?;
+                    let out_tail = next_log_chunk(&final_logs.stdout, &mut stdout_len);
+                    let err_tail = next_log_chunk(&final_logs.stderr, &mut stderr_len);
+                    if !out_tail.is_empty() {
+                        print!("{}", out_tail);
+                        std::io::Write::flush(&mut std::io::stdout())?;
+                    }
+                    if !err_tail.is_empty() {
+                        eprint!("{}", err_tail);
+                        std::io::Write::flush(&mut std::io::stderr())?;
+                    }
+                    break;
+                }
+
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             }
         }
         Commands::Run {
@@ -478,7 +527,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("{:<18} {:<16} {:<10} {}", id, status, pid, bundle);
                 }
             }
-            ContainerCommands::State { container_id } => {
+            ContainerCommands::State { container_id }
+            | ContainerCommands::Inspect { container_id } => {
                 let client = Client::new(socket_path);
                 let state = client.container_state(container_id).await?;
                 println!("{}", serde_json::to_string_pretty(&state)?);
@@ -507,4 +557,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+fn next_log_chunk<'a>(full: &'a str, printed_len: &mut usize) -> &'a str {
+    if full.len() < *printed_len {
+        *printed_len = 0;
+    }
+    let chunk = if full.is_char_boundary(*printed_len) {
+        &full[*printed_len..]
+    } else {
+        *printed_len = 0;
+        full
+    };
+    *printed_len = full.len();
+    chunk
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_log_chunk;
+
+    #[test]
+    fn test_next_log_chunk_appends_and_resets() {
+        let mut cursor = 0;
+        assert_eq!(next_log_chunk("hello\n", &mut cursor), "hello\n");
+        assert_eq!(next_log_chunk("hello\n", &mut cursor), "");
+        assert_eq!(next_log_chunk("hello\nworld\n", &mut cursor), "world\n");
+        // Truncated log resets cleanly from start.
+        assert_eq!(next_log_chunk("new\n", &mut cursor), "new\n");
+        assert_eq!(cursor, 4);
+    }
 }

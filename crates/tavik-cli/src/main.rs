@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use tavik_common::constants::{
     default_socket_path, default_state_dir, ENGINE_NAME, ENGINE_VERSION,
 };
-use tavik_common::protocol::{ContainerRunParams, ProcessStartParams};
+use tavik_common::protocol::{ContainerExecParams, ContainerRunParams, ProcessStartParams};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -114,6 +114,24 @@ enum Commands {
 
         /// Container ID
         container_id: String,
+    },
+
+    /// Execute a command inside a running OCI container
+    Exec {
+        /// Working directory inside the container
+        #[arg(short = 'w', long)]
+        workdir: Option<String>,
+
+        /// Environment variables (KEY=VALUE)
+        #[arg(short, long, value_parser = parse_key_val)]
+        env: Vec<(String, String)>,
+
+        /// Container ID
+        container_id: String,
+
+        /// Command and arguments to execute
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
     },
 
     /// Pull (if needed) and run a container from an OCI image
@@ -456,6 +474,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        }
+        Commands::Exec {
+            workdir,
+            env,
+            container_id,
+            command,
+        } => {
+            let client = Client::new(socket_path);
+            let mut env_map = HashMap::new();
+            for (k, v) in env {
+                env_map.insert(k, v);
+            }
+            let params = ContainerExecParams {
+                id: container_id,
+                command,
+                env: env_map,
+                working_dir: workdir,
+            };
+            let resp = client.container_exec(params).await?;
+            if !resp.stdout.is_empty() {
+                print!("{}", resp.stdout);
+            }
+            if !resp.stderr.is_empty() {
+                eprint!("{}", resp.stderr);
+            }
+            if resp.exit_code != 0 {
+                std::process::exit(resp.exit_code);
             }
         }
         Commands::Run {

@@ -2,8 +2,8 @@ use futures_util::{SinkExt, StreamExt};
 use std::path::{Path, PathBuf};
 use tavik_common::error::{Result, TavikError};
 use tavik_common::protocol::{
-    Action, ContainerLogsResponse, ContainerRunParams, GcSummary, ImageSummary, ProcessInfo,
-    ProcessStartParams, Request, Response, TavikClientCodec,
+    Action, ContainerExecParams, ContainerExecResponse, ContainerLogsResponse, ContainerRunParams,
+    GcSummary, ImageSummary, ProcessInfo, ProcessStartParams, Request, Response, TavikClientCodec,
 };
 use tavik_common::system::SystemInfo;
 use tokio::net::UnixStream;
@@ -157,6 +157,14 @@ impl Client {
 
     pub async fn container_logs(&self, id: String) -> Result<ContainerLogsResponse> {
         let val = self.send_action(Action::ContainerLogs { id }).await?;
+        serde_json::from_value(val).map_err(Into::into)
+    }
+
+    pub async fn container_exec(
+        &self,
+        params: ContainerExecParams,
+    ) -> Result<ContainerExecResponse> {
+        let val = self.send_action(Action::ContainerExec(params)).await?;
         serde_json::from_value(val).map_err(Into::into)
     }
 

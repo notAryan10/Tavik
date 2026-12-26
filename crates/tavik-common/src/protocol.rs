@@ -62,6 +62,7 @@ pub enum Action {
     ContainerLogs {
         id: String,
     },
+    ContainerExec(ContainerExecParams),
     ContainerRun(ContainerRunParams),
     ImagePull {
         reference: String,
@@ -77,6 +78,22 @@ pub enum Action {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContainerLogsResponse {
     pub id: String,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerExecParams {
+    pub id: String,
+    pub command: Vec<String>,
+    pub env: HashMap<String, String>,
+    pub working_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerExecResponse {
+    pub id: String,
+    pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
 }

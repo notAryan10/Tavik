@@ -175,6 +175,80 @@ impl ContainerExecutor {
         Ok((read_opt("stdout.log")?, read_opt("stderr.log")?))
     }
 
+    /// Executes an additional command inside a running container's namespaces
+    /// via the standalone `tavikr exec` helper. Returns `(exit_code, stdout, stderr)`.
+    pub fn exec(
+        &self,
+        id: &str,
+        command: &[String],
+        env: &[(String, String)],
+        working_dir: Option<&str>,
+    ) -> Result<(i32, String, String)> {
+        if command.is_empty() {
+            return Err(TavikError::Config(
+                "Exec command cannot be empty".to_string(),
+            ));
+        }
+        for arg in command {
+            if arg.contains('\0') {
+                return Err(TavikError::Config(
+                    "Exec command argument contains NUL byte".to_string(),
+                ));
+            }
+        }
+
+        let state = self.load_state(id)?;
+        if state.status != ContainerStatus::Running {
+            return Err(TavikError::InvalidState(format!(
+                "Cannot exec in container '{}': status is '{}' (expected 'running')",
+                id, state.status
+            )));
+        }
+        let pid = state.pid.ok_or_else(|| {
+            TavikError::InvalidState(format!(
+                "Cannot exec in container '{}': missing init PID",
+                id
+            ))
+        })?;
+
+        #[cfg(target_os = "linux")]
+        {
+            let helper = find_tavikr_binary().ok_or_else(|| {
+                TavikError::Execution(
+                    "Dedicated 'tavikr' runtime helper binary not found for exec.".to_string(),
+                )
+            })?;
+
+            let mut cmd = std::process::Command::new(helper);
+            cmd.arg("--root").arg(&self.state_dir);
+            cmd.arg("exec").arg("--pid").arg(pid.to_string());
+            if let Some(cwd) = working_dir {
+                cmd.arg("--cwd").arg(cwd);
+            }
+            for (k, v) in env {
+                cmd.arg("--env").arg(format!("{}={}", k, v));
+            }
+            cmd.arg("--").args(command);
+
+            let output = cmd.output().map_err(|e| {
+                TavikError::Execution(format!("Failed to run 'tavikr exec': {}", e))
+            })?;
+
+            let exit_code = output.status.code().unwrap_or(1);
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            Ok((exit_code, stdout, stderr))
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pid, env, working_dir);
+            Err(TavikError::Execution(
+                "Container exec requires Linux namespaces (setns)".to_string(),
+            ))
+        }
+    }
+
     fn state_file_path(&self, id: &str) -> PathBuf {
         self.container_dir(id).join("state.json")
     }

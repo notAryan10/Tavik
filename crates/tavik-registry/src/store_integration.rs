@@ -40,6 +40,10 @@ pub async fn pull_image(
         .resolve_manifest_for_platform(reference, target_os, target_arch, target_variant)
         .await?;
 
+    // Pin the store lifecycle across blob checks, ingestion, and metadata persistence
+    // so concurrent GC cannot delete newly ingested blobs before save_image() completes.
+    let _lifecycle_guard = store.lock_lifecycle_read().await;
+
     let mut newly_downloaded_blobs = 0;
     let mut reused_blobs = 0;
 

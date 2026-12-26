@@ -331,6 +331,7 @@ async fn handle_connection(
                 let canonical = ImageReference::parse(&reference)
                     .map(|r| r.canonical())
                     .unwrap_or_else(|_| reference.clone());
+                let _lifecycle_guard = image_service.store().lock_lifecycle_write().await;
                 match image_service
                     .store()
                     .metadata()
@@ -443,6 +444,7 @@ async fn handle_image_gc(
     runtime: &ContainerExecutor,
     image_service: &ImageService,
 ) -> Result<GcSummary> {
+    let gc_guard = image_service.store().lock_lifecycle_write().await;
     let mut protected = std::collections::HashSet::new();
     let mut protected_manifests = std::collections::HashSet::new();
 
@@ -521,7 +523,7 @@ async fn handle_image_gc(
 
     let report = image_service
         .store()
-        .gc_unreferenced_blobs(&protected)
+        .gc_unreferenced_blobs_locked(&protected, &gc_guard)
         .await
         .map_err(|e| TavikError::Execution(format!("Failed to run image GC: {}", e)))?;
     Ok(GcSummary {
@@ -549,19 +551,39 @@ async fn handle_container_run(
     let lookup_ref = ImageReference::parse(&params.image)
         .map(|r| r.canonical())
         .unwrap_or_else(|_| params.image.clone());
-    let existing = image_service
-        .store()
-        .metadata()
-        .get_image(&lookup_ref)
-        .await
-        .map_err(|e| TavikError::Execution(format!("Failed to query image store: {}", e)))?;
-    let resolved_ref = if let Some(rec) = existing {
-        rec.reference
-    } else {
-        info!("Image '{}' not found locally; pulling...", params.image);
-        handle_image_pull(image_service, registry, &params.image)
-            .await?
-            .reference
+    // Acquire the shared lifecycle guard before checking metadata, preparing the
+    // bundle, and creating the container so GC/rmi cannot delete live content in
+    // the window before container state.json pins it. If an auto-pull is needed,
+    // drop the read guard first to avoid writer-starvation deadlocks on RwLock.
+    let (resolved_ref, _lifecycle_guard) = {
+        let guard = image_service.store().lock_lifecycle_read().await;
+        let existing = image_service
+            .store()
+            .metadata()
+            .get_image(&lookup_ref)
+            .await
+            .map_err(|e| TavikError::Execution(format!("Failed to query image store: {}", e)))?;
+        if let Some(rec) = existing {
+            (rec.reference, guard)
+        } else {
+            drop(guard);
+            info!("Image '{}' not found locally; pulling...", params.image);
+            let pulled = handle_image_pull(image_service, registry, &params.image).await?;
+            let guard = image_service.store().lock_lifecycle_read().await;
+            let confirmed = image_service
+                .store()
+                .metadata()
+                .get_image(&pulled.reference)
+                .await
+                .map_err(|e| TavikError::Execution(format!("Failed to query image store: {}", e)))?
+                .ok_or_else(|| {
+                    TavikError::NotFound(format!(
+                        "Image '{}' was removed before container '{}' could be created",
+                        pulled.reference, id
+                    ))
+                })?;
+            (confirmed.reference, guard)
+        }
     };
 
     let bundles_root = state_dir.join("bundles");
@@ -616,12 +638,15 @@ async fn handle_container_run(
     };
 
     if let Err(e) = runtime.create(&id, &bundle_info.bundle_dir) {
-        let _ = fs::remove_dir_all(&bundle_dir);
-        return Err(TavikError::Execution(format!(
-            "Failed to create container '{}' from image '{}': {}",
-            id, resolved_ref, e
-        )));
+        return Err(finish_failed_create(
+            runtime,
+            &id,
+            &resolved_ref,
+            e,
+            &bundle_dir,
+        ));
     }
+    drop(_lifecycle_guard);
 
     match runtime.start(&id) {
         Ok(state) => Ok(state),
@@ -648,6 +673,34 @@ async fn handle_container_run(
             }
         }
     }
+}
+
+fn finish_failed_create(
+    runtime: &ContainerExecutor,
+    id: &str,
+    resolved_ref: &str,
+    create_err: TavikError,
+    bundle_dir: &Path,
+) -> TavikError {
+    let container_dir = runtime.container_dir(id);
+    if container_dir.exists() {
+        return TavikError::Execution(format!(
+            "Failed to create container '{}' from image '{}': {}; recovery metadata preserved at {:?}, bundle preserved at {:?}",
+            id, resolved_ref, create_err, container_dir, bundle_dir
+        ));
+    }
+    if bundle_dir.exists() {
+        if let Err(rm_err) = fs::remove_dir_all(bundle_dir) {
+            return TavikError::Execution(format!(
+                "Failed to create container '{}' from image '{}': {}; failed to remove bundle {:?}: {}",
+                id, resolved_ref, create_err, bundle_dir, rm_err
+            ));
+        }
+    }
+    TavikError::Execution(format!(
+        "Failed to create container '{}' from image '{}': {}",
+        id, resolved_ref, create_err
+    ))
 }
 
 fn parse_stop_signal(sig: &str) -> Result<i32> {
@@ -826,5 +879,48 @@ mod tests {
         let runtime = ContainerExecutor::new(temp.path().join("runtime")).unwrap();
         assert!(handle_container_stop(&runtime, "../escape", None, None).is_err());
         assert!(handle_container_kill(&runtime, "a/b", "SIGTERM").is_err());
+    }
+
+    #[test]
+    fn test_finish_failed_create_preserves_bundle_when_recovery_metadata_exists() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = ContainerExecutor::new(temp.path().join("runtime")).unwrap();
+        let bundle_dir = temp.path().join("bundles").join("c1");
+        fs::create_dir_all(&bundle_dir).unwrap();
+        let container_dir = runtime.container_dir("c1");
+        fs::create_dir_all(&container_dir).unwrap();
+        fs::write(container_dir.join("cgroup.owner"), "owned").unwrap();
+
+        let err = finish_failed_create(
+            &runtime,
+            "c1",
+            "docker.io/library/alpine:latest",
+            TavikError::Execution("cgroup cleanup incomplete".to_string()),
+            &bundle_dir,
+        );
+        assert!(bundle_dir.exists(), "bundle must be preserved for recovery");
+        assert!(err.to_string().contains("recovery metadata preserved"));
+        assert!(err.to_string().contains("bundle preserved"));
+    }
+
+    #[test]
+    fn test_finish_failed_create_removes_bundle_when_no_recovery_metadata_exists() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = ContainerExecutor::new(temp.path().join("runtime")).unwrap();
+        let bundle_dir = temp.path().join("bundles").join("c2");
+        fs::create_dir_all(&bundle_dir).unwrap();
+
+        let err = finish_failed_create(
+            &runtime,
+            "c2",
+            "docker.io/library/alpine:latest",
+            TavikError::Execution("bad spec".to_string()),
+            &bundle_dir,
+        );
+        assert!(
+            !bundle_dir.exists(),
+            "bundle should be removed when no recovery metadata remains"
+        );
+        assert!(err.to_string().contains("bad spec"));
     }
 }

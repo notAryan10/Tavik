@@ -747,4 +747,147 @@ mod linux_rootless_tests {
         );
         assert!(!state_dir.join(id).exists());
     }
+
+    #[test]
+    fn test_rootless_overlayfs_two_container_isolation() {
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let lower_bundle = temp.path().join("lower_bundle");
+        let lower_dir = copy_busybox_rootfs(&lower_bundle);
+        fs::write(lower_dir.join("shared.txt"), "from-lower\n").unwrap();
+
+        let euid = unsafe { libc::geteuid() };
+        let egid = unsafe { libc::getegid() };
+
+        let make_overlay_bundle = |name: &str, cmd: &str| {
+            let bundle_dir = temp.path().join(name);
+            let rootfs = bundle_dir.join("rootfs");
+            let upper = bundle_dir.join("upper");
+            let work = bundle_dir.join("work");
+            fs::create_dir_all(&rootfs).unwrap();
+            fs::create_dir_all(&upper).unwrap();
+            fs::create_dir_all(&work).unwrap();
+
+            let mut spec = base_rootless_spec(
+                vec![LinuxIdMapping {
+                    container_id: 0,
+                    host_id: euid,
+                    size: 1,
+                }],
+                vec![LinuxIdMapping {
+                    container_id: 0,
+                    host_id: egid,
+                    size: 1,
+                }],
+                User {
+                    uid: 0,
+                    gid: 0,
+                    additional_gids: vec![],
+                },
+                vec![
+                    "/bin/busybox".to_string(),
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    cmd.to_string(),
+                ],
+            );
+            spec.annotations.insert(
+                "tavik.overlay.lowerdir".to_string(),
+                lower_dir.to_string_lossy().into_owned(),
+            );
+            spec.annotations.insert(
+                "tavik.overlay.upperdir".to_string(),
+                upper.to_string_lossy().into_owned(),
+            );
+            spec.annotations.insert(
+                "tavik.overlay.workdir".to_string(),
+                work.to_string_lossy().into_owned(),
+            );
+            fs::write(
+                bundle_dir.join("config.json"),
+                serde_json::to_string_pretty(&spec).unwrap(),
+            )
+            .unwrap();
+            (bundle_dir, upper)
+        };
+
+        let (bundle_a, upper_a) = make_overlay_bundle(
+            "bundle-a",
+            "echo only-in-a > /marker-a && echo from-a > /shared.txt",
+        );
+        let (bundle_b, upper_b) = make_overlay_bundle(
+            "bundle-b",
+            "test ! -e /marker-a && echo B_ISOLATED > /marker-b && /bin/busybox cat /shared.txt > /seen-shared.txt",
+        );
+
+        let executor = ContainerExecutor::new(state_dir).unwrap();
+        let id_a = "rootless-overlay-a";
+        let id_b = "rootless-overlay-b";
+
+        executor.create(id_a, &bundle_a).unwrap();
+        executor.start(id_a).unwrap();
+        wait_stopped(&executor, id_a);
+
+        let (_, stderr_a) = executor.logs(id_a).unwrap();
+        assert!(
+            stderr_a.is_empty(),
+            "Container A stderr was not empty: {}",
+            stderr_a
+        );
+        assert_eq!(
+            fs::read_to_string(upper_a.join("marker-a")).unwrap().trim(),
+            "only-in-a"
+        );
+        assert_eq!(
+            fs::read_to_string(upper_a.join("shared.txt"))
+                .unwrap()
+                .trim(),
+            "from-a"
+        );
+        assert!(
+            !lower_dir.join("marker-a").exists(),
+            "Container A write leaked into shared lowerdir"
+        );
+        assert_eq!(
+            fs::read_to_string(lower_dir.join("shared.txt"))
+                .unwrap()
+                .trim(),
+            "from-lower",
+            "Container A copy-up modified shared lowerdir"
+        );
+
+        // Delete container A and its bundle before starting container B.
+        executor.delete(id_a, false).unwrap();
+        fs::remove_dir_all(&bundle_a).unwrap();
+
+        executor.create(id_b, &bundle_b).unwrap();
+        executor.start(id_b).unwrap();
+        wait_stopped(&executor, id_b);
+
+        let (_, stderr_b) = executor.logs(id_b).unwrap();
+        assert!(
+            stderr_b.is_empty(),
+            "Container B stderr was not empty: {}",
+            stderr_b
+        );
+        assert_eq!(
+            fs::read_to_string(upper_b.join("marker-b")).unwrap().trim(),
+            "B_ISOLATED"
+        );
+        assert_eq!(
+            fs::read_to_string(upper_b.join("seen-shared.txt"))
+                .unwrap()
+                .trim(),
+            "from-lower"
+        );
+        assert!(!lower_dir.join("marker-b").exists());
+        assert_eq!(
+            fs::read_to_string(lower_dir.join("shared.txt"))
+                .unwrap()
+                .trim(),
+            "from-lower"
+        );
+
+        executor.delete(id_b, false).unwrap();
+    }
 }

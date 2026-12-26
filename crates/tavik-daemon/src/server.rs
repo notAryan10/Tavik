@@ -5,8 +5,8 @@ use std::sync::Arc;
 use tavik_common::constants::ENGINE_VERSION;
 use tavik_common::error::{Result, TavikError};
 use tavik_common::protocol::{
-    Action, ContainerLogsResponse, ContainerRunParams, GcSummary, ImageSummary, Request, Response,
-    TavikClientCodec, TavikServerCodec,
+    Action, ContainerExecResponse, ContainerLogsResponse, ContainerRunParams, GcSummary,
+    ImageSummary, Request, Response, TavikClientCodec, TavikServerCodec,
 };
 use tavik_common::system::SystemInfo;
 use tavik_core::{ImageService, ProcessSupervisor, StateStore};
@@ -285,6 +285,30 @@ async fn handle_connection(
                         Ok((stdout, stderr)) => {
                             Response::ok(req_id, &ContainerLogsResponse { id, stdout, stderr })?
                         }
+                        Err(err) => Response::err(req_id, err),
+                    }
+                }
+            }
+            Action::ContainerExec(params) => {
+                if let Err(err) = validate_container_id(&params.id) {
+                    Response::err(req_id, err)
+                } else {
+                    let env_vec: Vec<(String, String)> = params.env.into_iter().collect();
+                    match runtime.exec(
+                        &params.id,
+                        &params.command,
+                        &env_vec,
+                        params.working_dir.as_deref(),
+                    ) {
+                        Ok((exit_code, stdout, stderr)) => Response::ok(
+                            req_id,
+                            &ContainerExecResponse {
+                                id: params.id,
+                                exit_code,
+                                stdout,
+                                stderr,
+                            },
+                        )?,
                         Err(err) => Response::err(req_id, err),
                     }
                 }

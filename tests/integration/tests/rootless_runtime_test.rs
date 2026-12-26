@@ -1109,6 +1109,98 @@ mod linux_rootless_tests {
         fs::remove_dir_all(&bundle_dir).unwrap();
     }
 
+    #[test]
+    fn test_rootless_exec_enters_container_namespaces() {
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let bundle_dir = temp.path().join("bundle");
+        let rootfs = copy_busybox_rootfs(&bundle_dir);
+
+        let euid = unsafe { libc::geteuid() };
+        let egid = unsafe { libc::getegid() };
+        let spec = base_rootless_spec(
+            vec![LinuxIdMapping {
+                container_id: 0,
+                host_id: euid,
+                size: 1,
+            }],
+            vec![LinuxIdMapping {
+                container_id: 0,
+                host_id: egid,
+                size: 1,
+            }],
+            User {
+                uid: 0,
+                gid: 0,
+                additional_gids: vec![],
+            },
+            vec![
+                "/bin/busybox".to_string(),
+                "sh".to_string(),
+                "-c".to_string(),
+                "echo inside-rootless > /tmp/exec_probe.txt && /bin/busybox sleep 30".to_string(),
+            ],
+        );
+        fs::write(
+            bundle_dir.join("config.json"),
+            serde_json::to_string_pretty(&spec).unwrap(),
+        )
+        .unwrap();
+
+        let executor = ContainerExecutor::new(state_dir).unwrap();
+        let id = "rootless-exec-01";
+        executor.create(id, &bundle_dir).unwrap();
+        executor.start(id).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !rootfs.join("tmp/exec_probe.txt").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "Container did not write /tmp/exec_probe.txt in time"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let (code, stdout, stderr) = executor
+            .exec(
+                id,
+                &[
+                    "/bin/busybox".to_string(),
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "cat /tmp/exec_probe.txt && echo EXEC_ENV=$MY_VAR && /bin/busybox id -u"
+                        .to_string(),
+                ],
+                &[("MY_VAR".to_string(), "hello".to_string())],
+                Some("/tmp"),
+            )
+            .unwrap();
+        assert_eq!(code, 0, "exec stderr: {}", stderr);
+        assert!(stdout.contains("inside-rootless"), "stdout: {:?}", stdout);
+        assert!(stdout.contains("EXEC_ENV=hello"), "stdout: {:?}", stdout);
+        assert!(stdout.contains("0"), "stdout: {:?}", stdout);
+
+        let (exit42, _, _) = executor
+            .exec(
+                id,
+                &[
+                    "/bin/busybox".to_string(),
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "exit 42".to_string(),
+                ],
+                &[],
+                None,
+            )
+            .unwrap();
+        assert_eq!(exit42, 42);
+
+        executor
+            .stop(id, Some(15), Some(Duration::from_secs(5)))
+            .unwrap();
+        executor.delete(id, false).unwrap();
+    }
+
     fn relax_dir_perms(dir: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let meta = fs::symlink_metadata(dir)?;

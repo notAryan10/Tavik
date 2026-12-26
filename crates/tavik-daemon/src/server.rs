@@ -258,7 +258,7 @@ async fn handle_connection(
                         Ok(()) => {
                             let managed_bundle = state_dir.join("bundles").join(&id);
                             if managed_bundle.exists() {
-                                if let Err(e) = fs::remove_dir_all(&managed_bundle) {
+                                if let Err(e) = remove_managed_bundle(&managed_bundle) {
                                     Response::err(
                                         req_id,
                                         TavikError::Io(format!(
@@ -628,7 +628,7 @@ async fn handle_container_run(
         Ok(info) => info,
         Err(e) => {
             if bundle_dir.exists() {
-                let _ = fs::remove_dir_all(&bundle_dir);
+                let _ = remove_managed_bundle(&bundle_dir);
             }
             return Err(TavikError::Execution(format!(
                 "Failed to prepare OverlayFS bundle for '{}' from '{}': {}",
@@ -654,7 +654,7 @@ async fn handle_container_run(
             match runtime.delete(&id, true) {
                 Ok(()) => {
                     if bundle_dir.exists() {
-                        if let Err(rm_err) = fs::remove_dir_all(&bundle_dir) {
+                        if let Err(rm_err) = remove_managed_bundle(&bundle_dir) {
                             return Err(TavikError::Execution(format!(
                                 "Failed to start container '{}' from image '{}': {}; runtime deleted, but failed to remove bundle {:?}: {}",
                                 id, resolved_ref, e, bundle_dir, rm_err
@@ -675,6 +675,38 @@ async fn handle_container_run(
     }
 }
 
+/// Removes a daemon-managed bundle directory, relaxing OverlayFS `work/`
+/// subdirectory permissions (which Linux creates with mode `0o000`) so
+/// rootless `remove_dir_all` can unlink it.
+fn remove_managed_bundle(bundle_dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let work_dir = bundle_dir.join("work");
+        if work_dir.is_dir() {
+            relax_dir_perms_for_removal(&work_dir);
+        }
+    }
+    fs::remove_dir_all(bundle_dir)
+}
+
+#[cfg(unix)]
+fn relax_dir_perms_for_removal(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_dir() {
+            let mode = meta.permissions().mode();
+            if mode & 0o700 != 0o700 {
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700));
+            }
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    relax_dir_perms_for_removal(&entry.path());
+                }
+            }
+        }
+    }
+}
+
 fn finish_failed_create(
     runtime: &ContainerExecutor,
     id: &str,
@@ -690,7 +722,7 @@ fn finish_failed_create(
         ));
     }
     if bundle_dir.exists() {
-        if let Err(rm_err) = fs::remove_dir_all(bundle_dir) {
+        if let Err(rm_err) = remove_managed_bundle(bundle_dir) {
             return TavikError::Execution(format!(
                 "Failed to create container '{}' from image '{}': {}; failed to remove bundle {:?}: {}",
                 id, resolved_ref, create_err, bundle_dir, rm_err

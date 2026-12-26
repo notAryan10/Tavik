@@ -3,7 +3,9 @@ use crate::error::StoreError;
 use crate::lock::KeyedLock;
 use crate::metadata::MetadataStore;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use tracing::debug;
 
 /// Content-Addressable Storage (CAS) for OCI image blobs and metadata.
@@ -14,6 +16,7 @@ pub struct ContentStore {
     tmp_dir: PathBuf,
     metadata: MetadataStore,
     locks: KeyedLock,
+    lifecycle_lock: Arc<RwLock<()>>,
 }
 
 impl ContentStore {
@@ -32,6 +35,7 @@ impl ContentStore {
 
         let metadata = MetadataStore::new(metadata_file);
         let locks = KeyedLock::new();
+        let lifecycle_lock = Arc::new(RwLock::new(()));
 
         Ok(Self {
             root,
@@ -39,7 +43,21 @@ impl ContentStore {
             tmp_dir,
             metadata,
             locks,
+            lifecycle_lock,
         })
+    }
+
+    /// Acquires a shared lifecycle lock that prevents garbage collection and
+    /// image removal from deleting content while a pull or container creation
+    /// is in progress. Multiple shared guards may be held concurrently.
+    pub async fn lock_lifecycle_read(&self) -> OwnedRwLockReadGuard<()> {
+        Arc::clone(&self.lifecycle_lock).read_owned().await
+    }
+
+    /// Acquires an exclusive lifecycle lock used by garbage collection and
+    /// image removal to serialize against active pulls and container creation.
+    pub async fn lock_lifecycle_write(&self) -> OwnedRwLockWriteGuard<()> {
+        Arc::clone(&self.lifecycle_lock).write_owned().await
     }
 
     /// Returns the root directory of the store.
@@ -238,6 +256,19 @@ impl ContentStore {
     pub async fn gc_unreferenced_blobs(
         &self,
         protected_digests: &std::collections::HashSet<String>,
+    ) -> Result<GcReport, StoreError> {
+        let guard = self.lock_lifecycle_write().await;
+        self.gc_unreferenced_blobs_locked(protected_digests, &guard)
+            .await
+    }
+
+    /// Same as [`Self::gc_unreferenced_blobs`] when the caller already holds the
+    /// exclusive lifecycle write guard (e.g. across container/image liveness scanning
+    /// and cached lowerdir removal).
+    pub async fn gc_unreferenced_blobs_locked(
+        &self,
+        protected_digests: &std::collections::HashSet<String>,
+        _guard: &OwnedRwLockWriteGuard<()>,
     ) -> Result<GcReport, StoreError> {
         let mut live: std::collections::HashSet<String> = protected_digests.clone();
         for img in self.metadata.list_images().await? {

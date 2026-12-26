@@ -54,3 +54,53 @@ async fn test_concurrent_ingestion_safety() {
         .collect();
     assert_eq!(entries.len(), 1);
 }
+
+#[tokio::test]
+async fn test_gc_waits_for_lifecycle_read_pin() {
+    let temp = tempdir().unwrap();
+    let store = std::sync::Arc::new(ContentStore::new(temp.path()).unwrap());
+
+    // Simulate an in-progress pull holding the shared lifecycle guard.
+    let pull_guard = store.lock_lifecycle_read().await;
+    let (digest, size, _) = store
+        .ingest_bytes(b"layer-being-pulled", None)
+        .await
+        .unwrap();
+
+    // Launch GC concurrently before the image record is saved.
+    let store_for_gc = store.clone();
+    let gc_task = tokio::spawn(async move {
+        store_for_gc
+            .gc_unreferenced_blobs(&std::collections::HashSet::new())
+            .await
+    });
+
+    // Give GC a chance to run; it must block on the lifecycle lock and leave the blob intact.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!gc_task.is_finished(), "GC must wait for lifecycle pin");
+    assert!(store.has_blob(&digest), "pinned blob must not be deleted");
+
+    // Finish the pull by persisting the image record, then release the pin.
+    let now = chrono::Utc::now();
+    store
+        .metadata()
+        .save_image(tavik_store::ImageRecord {
+            reference: "docker.io/library/pinned:latest".to_string(),
+            manifest_digest:
+                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .to_string(),
+            config_digest: digest.clone(),
+            layer_digests: vec![],
+            size,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    drop(pull_guard);
+
+    let report = gc_task.await.unwrap().unwrap();
+    assert_eq!(report.removed_blobs, 0);
+    assert_eq!(report.kept_blobs, 1);
+    assert!(store.has_blob(&digest));
+}

@@ -2,6 +2,8 @@ use crate::client::RegistryClient;
 use crate::error::RegistryError;
 use crate::reference::ImageReference;
 use chrono::Utc;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use tavik_store::{ContentStore, ImageRecord};
 use tracing::{debug, info};
 
@@ -11,6 +13,15 @@ pub struct PullResult {
     pub record: ImageRecord,
     pub newly_downloaded_blobs: usize,
     pub reused_blobs: usize,
+}
+
+/// A downloaded blob, removed on drop.
+struct TempDownload(PathBuf);
+
+impl Drop for TempDownload {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Orchestrates pulling an OCI image from a registry and ingesting all manifests,
@@ -40,78 +51,48 @@ pub async fn pull_image(
         .resolve_manifest_for_platform(reference, target_os, target_arch, target_variant)
         .await?;
 
-    // Pin the store lifecycle across blob checks, ingestion, and metadata persistence
-    // so concurrent GC cannot delete newly ingested blobs before save_image() completes.
-    let _lifecycle_guard = store.lock_lifecycle_read().await;
-
-    let mut newly_downloaded_blobs = 0;
-    let mut reused_blobs = 0;
-
-    // 2. Download and ingest config blob
+    // 2. Download missing blobs without holding the store lock: a slow registry must not
+    // hold up GC or rmi, and with them every later run.
     let config_digest = &manifest.config.digest;
-    if store.has_blob(config_digest) {
-        debug!("Config blob {} already in CAS; reusing", config_digest);
-        reused_blobs += 1;
-    } else {
-        debug!("Downloading config blob {}...", config_digest);
-        let config_bytes = client.download_blob(reference, config_digest).await?;
-        store
-            .ingest_bytes(&config_bytes, Some(config_digest))
-            .await?;
-        newly_downloaded_blobs += 1;
-    }
-
-    // 3. Download and ingest each layer blob
-    let mut layer_digests = Vec::with_capacity(manifest.layers.len());
-    let mut total_size = manifest.config.size;
-
-    for (idx, layer) in manifest.layers.iter().enumerate() {
-        total_size += layer.size;
-        layer_digests.push(layer.digest.clone());
-
-        if store.has_blob(&layer.digest) {
-            debug!(
-                "Layer {} ({}) already present in CAS; skipping download",
-                idx, layer.digest
+    let blobs: HashMap<&String, u64> = std::iter::once(&manifest.config)
+        .chain(&manifest.layers)
+        .map(|d| (&d.digest, d.size))
+        .collect();
+    let mut downloaded: HashMap<&String, TempDownload> = HashMap::new();
+    let _lifecycle_guard = loop {
+        let guard = store.lock_lifecycle_read().await;
+        // GC may have removed a blob since the last check, so check again under the lock.
+        let missing: Vec<_> = blobs
+            .iter()
+            .filter(|(d, _)| !store.has_blob(d) && !downloaded.contains_key(*d))
+            .collect();
+        if missing.is_empty() {
+            break guard;
+        }
+        drop(guard);
+        for (digest, size) in missing {
+            debug!("Downloading blob {} ({} bytes)...", digest, size);
+            let temp = TempDownload(
+                store
+                    .root()
+                    .join("tmp")
+                    .join(format!("pull.tmp.{}", uuid::Uuid::new_v4())),
             );
-            reused_blobs += 1;
-            continue;
+            client
+                .download_blob_stream(reference, digest, Some(*size), &temp.0)
+                .await?;
+            downloaded.insert(*digest, temp);
         }
+    };
 
-        debug!(
-            "Streaming layer {} ({}, {} bytes)...",
-            idx, layer.digest, layer.size
-        );
-
-        // Download to a temporary file in the store's tmp directory
-        let temp_filename = format!("pull.tmp.{}", uuid::Uuid::new_v4());
-        let temp_download_path = store.root().join("tmp").join(temp_filename);
-
-        let dl_res = client
-            .download_blob_stream(
-                reference,
-                &layer.digest,
-                Some(layer.size),
-                &temp_download_path,
-            )
-            .await;
-
-        if let Err(e) = dl_res {
-            let _ = tokio::fs::remove_file(&temp_download_path).await;
-            return Err(e);
-        }
-
-        // Ingest into CAS with verification
-        let ingest_res = store
-            .ingest_file(&temp_download_path, Some(&layer.digest))
-            .await;
-
-        // Cleanup temporary download file after ingestion
-        let _ = tokio::fs::remove_file(&temp_download_path).await;
-
-        ingest_res?;
-        newly_downloaded_blobs += 1;
+    // 3. Ingest under the lock, which is held until the metadata below references the blobs.
+    for (digest, temp) in &downloaded {
+        store.ingest_file(&temp.0, Some(digest.as_str())).await?;
     }
+    let newly_downloaded_blobs = downloaded.len();
+    let reused_blobs = 1 + manifest.layers.len() - newly_downloaded_blobs;
+    let layer_digests: Vec<String> = manifest.layers.iter().map(|l| l.digest.clone()).collect();
+    let total_size = manifest.config.size + manifest.layers.iter().map(|l| l.size).sum::<u64>();
 
     // 4. Record image metadata entry as the final atomic operation
     let now = Utc::now();

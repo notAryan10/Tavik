@@ -1,3 +1,4 @@
+pub mod bundle;
 pub mod executor;
 pub mod init;
 mod mounts;

@@ -61,6 +61,8 @@ pub enum Action {
     },
     ContainerLogs {
         id: String,
+        stdout_offset: u64,
+        stderr_offset: u64,
     },
     ContainerExec(ContainerExecParams),
     ContainerRun(ContainerRunParams),
@@ -75,11 +77,15 @@ pub enum Action {
     Shutdown,
 }
 
+/// Raw log bytes that follow the requested offsets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContainerLogsResponse {
-    pub id: String,
-    pub stdout: String,
-    pub stderr: String,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// More bytes can be read right away.
+    pub more: bool,
+    /// The container may still write output.
+    pub running: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,12 +96,12 @@ pub struct ContainerExecParams {
     pub working_dir: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ContainerExecResponse {
-    pub id: String,
-    pub exit_code: i32,
-    pub stdout: String,
-    pub stderr: String,
+/// `ContainerExec` is answered with any number of output events, then `Exit` or an error.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ContainerExecEvent {
+    Stdout(Vec<u8>),
+    Stderr(Vec<u8>),
+    Exit(i32),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

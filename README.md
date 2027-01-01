@@ -255,7 +255,7 @@ Implemented:
 - Rootless execution with user namespaces, subuid/subgid mappings, and delegated cgroups v2.
 - OCI `maskedPaths` and `readonlyPaths` protection for `/proc`, and read-only root filesystems (`root.readonly`).
 - OCI `mounts`: bind mounts, `tmpfs` and other filesystems, and a standard `/dev`. Shared and slave propagation are not supported.
-- OverlayFS writable layers for `tavik run`, and image garbage collection that keeps data still used by containers. These do not have automated Linux tests yet.
+- OverlayFS writable layers for `tavik run`, and image garbage collection that keeps data still used by containers. OverlayFS has Linux tests: two rootless containers on the same image keep their changes apart, a container's layer is kept until the container is deleted, and the rootful `ImageService` end-to-end test runs a container on an OverlayFS root. Garbage collection has unit tests only, and `tavik run` has no end-to-end Linux test yet.
 - cgroups v2 manager (`cpu`, `memory`, `pids`, `cgroup.kill` with `pidfd` fallback).
 - Linux capabilities (dynamic `cap_last_cap`), `PR_SET_NO_NEW_PRIVS`, and seccomp BPF compilation/installation (`aarch64` / `x86_64`).
 - OCI registry pull client (tested live against Docker Hub `alpine`), SHA-256 CAS store, gzip/zstd/raw tar layer unpacker with whiteout & path-traversal protection, UID/GID/group resolution, and `ImageService` end-to-end bundle execution.

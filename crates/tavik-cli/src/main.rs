@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use tavik_common::constants::{
     default_socket_path, default_state_dir, ENGINE_NAME, ENGINE_VERSION,
 };
-use tavik_common::protocol::{ContainerExecParams, ContainerRunParams, ProcessStartParams};
+use tavik_common::protocol::{
+    ContainerExecEvent, ContainerExecParams, ContainerRunParams, ProcessStartParams,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -435,44 +437,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             container_id,
         } => {
             let client = Client::new(socket_path);
-            let mut stdout_len = 0usize;
-            let mut stderr_len = 0usize;
-
+            let (mut stdout_offset, mut stderr_offset) = (0, 0);
             loop {
-                let logs = client.container_logs(container_id.clone()).await?;
-                let out_chunk = next_log_chunk(&logs.stdout, &mut stdout_len);
-                let err_chunk = next_log_chunk(&logs.stderr, &mut stderr_len);
-                if !out_chunk.is_empty() {
-                    print!("{}", out_chunk);
-                    std::io::Write::flush(&mut std::io::stdout())?;
+                let logs = client
+                    .container_logs(container_id.clone(), stdout_offset, stderr_offset)
+                    .await?;
+                emit(std::io::stdout(), &logs.stdout)?;
+                emit(std::io::stderr(), &logs.stderr)?;
+                stdout_offset += logs.stdout.len() as u64;
+                stderr_offset += logs.stderr.len() as u64;
+                if logs.more {
+                    continue;
                 }
-                if !err_chunk.is_empty() {
-                    eprint!("{}", err_chunk);
-                    std::io::Write::flush(&mut std::io::stderr())?;
-                }
-
-                if !follow {
+                if !follow || !logs.running {
                     break;
                 }
-
-                let state = client.container_state(container_id.clone()).await?;
-                let status = state.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                if status == "stopped" {
-                    // One final read to flush any output written right before exit.
-                    let final_logs = client.container_logs(container_id).await?;
-                    let out_tail = next_log_chunk(&final_logs.stdout, &mut stdout_len);
-                    let err_tail = next_log_chunk(&final_logs.stderr, &mut stderr_len);
-                    if !out_tail.is_empty() {
-                        print!("{}", out_tail);
-                        std::io::Write::flush(&mut std::io::stdout())?;
-                    }
-                    if !err_tail.is_empty() {
-                        eprint!("{}", err_tail);
-                        std::io::Write::flush(&mut std::io::stderr())?;
-                    }
-                    break;
-                }
-
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             }
         }
@@ -493,15 +472,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 env: env_map,
                 working_dir: workdir,
             };
-            let resp = client.container_exec(params).await?;
-            if !resp.stdout.is_empty() {
-                print!("{}", resp.stdout);
+            let mut write_err = None;
+            let exit_code = client
+                .container_exec(params, |event| {
+                    let res = match event {
+                        ContainerExecEvent::Stdout(data) => emit(std::io::stdout(), &data),
+                        ContainerExecEvent::Stderr(data) => emit(std::io::stderr(), &data),
+                        ContainerExecEvent::Exit(_) => Ok(()),
+                    };
+                    if let Err(e) = res {
+                        write_err.get_or_insert(e);
+                    }
+                })
+                .await?;
+            if let Some(e) = write_err {
+                return Err(e.into());
             }
-            if !resp.stderr.is_empty() {
-                eprint!("{}", resp.stderr);
-            }
-            if resp.exit_code != 0 {
-                std::process::exit(resp.exit_code);
+            if exit_code != 0 {
+                std::process::exit(exit_code);
             }
         }
         Commands::Run {
@@ -605,32 +593,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn next_log_chunk<'a>(full: &'a str, printed_len: &mut usize) -> &'a str {
-    if full.len() < *printed_len {
-        *printed_len = 0;
-    }
-    let chunk = if full.is_char_boundary(*printed_len) {
-        &full[*printed_len..]
-    } else {
-        *printed_len = 0;
-        full
-    };
-    *printed_len = full.len();
-    chunk
-}
-
-#[cfg(test)]
-mod tests {
-    use super::next_log_chunk;
-
-    #[test]
-    fn test_next_log_chunk_appends_and_resets() {
-        let mut cursor = 0;
-        assert_eq!(next_log_chunk("hello\n", &mut cursor), "hello\n");
-        assert_eq!(next_log_chunk("hello\n", &mut cursor), "");
-        assert_eq!(next_log_chunk("hello\nworld\n", &mut cursor), "world\n");
-        // Truncated log resets cleanly from start.
-        assert_eq!(next_log_chunk("new\n", &mut cursor), "new\n");
-        assert_eq!(cursor, 4);
+/// Writes raw container output. Exits quietly if the reader is gone, as with `| head`.
+fn emit(mut out: impl std::io::Write, data: &[u8]) -> std::io::Result<()> {
+    match out.write_all(data).and_then(|_| out.flush()) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => std::process::exit(0),
+        res => res,
     }
 }

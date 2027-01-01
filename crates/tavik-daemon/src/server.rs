@@ -2,19 +2,23 @@ use futures_util::{SinkExt, StreamExt};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tavik_common::constants::ENGINE_VERSION;
 use tavik_common::error::{Result, TavikError};
 use tavik_common::protocol::{
-    Action, ContainerExecResponse, ContainerLogsResponse, ContainerRunParams, GcSummary,
-    ImageSummary, Request, Response, TavikClientCodec, TavikServerCodec,
+    Action, ContainerExecEvent, ContainerRunParams, GcSummary, ImageSummary, Request, Response,
+    TavikClientCodec, TavikServerCodec,
 };
 use tavik_common::system::SystemInfo;
 use tavik_core::{ImageService, ProcessSupervisor, StateStore};
 use tavik_image::config::ImageConfigOverrides;
 use tavik_registry::{pull_image, ImageReference, RegistryClient};
+use tavik_runtime::bundle::{remove_bundle, remove_tree};
 use tavik_runtime::ContainerExecutor;
 use tavik_store::ContentStore;
+use tokio::io::AsyncReadExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
 use tokio_util::codec::Framed;
@@ -238,7 +242,13 @@ async fn handle_connection(
                     Response::err(req_id, err)
                 } else {
                     match runtime.load_state(&id) {
-                        Ok(state) => Response::ok(req_id, &state)?,
+                        Ok(mut state) => {
+                            // The PID of a stopped container may belong to another process.
+                            if state.status == tavik_runtime::ContainerStatus::Stopped {
+                                state.pid = None;
+                            }
+                            Response::ok(req_id, &state)?
+                        }
                         Err(err) => Response::err(req_id, err),
                     }
                 }
@@ -254,72 +264,40 @@ async fn handle_connection(
                 }
             }
             Action::ContainerDelete { id, force } => {
-                if let Err(err) = validate_container_id(&id) {
-                    Response::err(req_id, err)
-                } else {
-                    // Held until the bundle is gone too, so a new container cannot claim it.
-                    let claim = IdClaim::new(state_dir, &id);
-                    let deleted = match &claim {
-                        Ok(_) => runtime.delete(&id, force),
-                        Err(err) => Err(TavikError::InvalidState(err.to_string())),
-                    };
-                    match deleted {
-                        Ok(()) => {
-                            let managed_bundle = state_dir.join("bundles").join(&id);
-                            if managed_bundle.exists() {
-                                if let Err(e) = remove_managed_bundle(&managed_bundle) {
-                                    Response::err(
-                                        req_id,
-                                        TavikError::Io(format!(
-                                            "Container '{}' deleted, but failed to remove managed bundle {:?}: {}",
-                                            id, managed_bundle, e
-                                        )),
-                                    )
-                                } else {
-                                    Response::ok(req_id, &format!("Container {} deleted", id))?
-                                }
-                            } else {
-                                Response::ok(req_id, &format!("Container {} deleted", id))?
-                            }
-                        }
-                        Err(err) => Response::err(req_id, err),
-                    }
+                match handle_container_delete(state_dir, &runtime, &id, force) {
+                    Ok(()) => Response::ok(req_id, &format!("Container {} deleted", id))?,
+                    Err(err) => Response::err(req_id, err),
                 }
             }
-            Action::ContainerLogs { id } => {
-                if let Err(err) = validate_container_id(&id) {
-                    Response::err(req_id, err)
-                } else {
-                    match runtime.logs(&id) {
-                        Ok((stdout, stderr)) => {
-                            Response::ok(req_id, &ContainerLogsResponse { id, stdout, stderr })?
-                        }
-                        Err(err) => Response::err(req_id, err),
-                    }
+            Action::ContainerLogs {
+                id,
+                stdout_offset,
+                stderr_offset,
+            } => {
+                let logs = validate_container_id(&id)
+                    .and_then(|_| runtime.read_logs(&id, stdout_offset, stderr_offset));
+                match logs {
+                    Ok(logs) => Response::ok(req_id, &logs)?,
+                    Err(err) => Response::err(req_id, err),
                 }
             }
             Action::ContainerExec(params) => {
-                if let Err(err) = validate_container_id(&params.id) {
-                    Response::err(req_id, err)
-                } else {
-                    let env_vec: Vec<(String, String)> = params.env.into_iter().collect();
-                    match runtime.exec(
+                let env: Vec<(String, String)> = params.env.into_iter().collect();
+                let cmd = validate_container_id(&params.id).and_then(|_| {
+                    runtime.exec_command(
                         &params.id,
                         &params.command,
-                        &env_vec,
+                        &env,
                         params.working_dir.as_deref(),
-                    ) {
-                        Ok((exit_code, stdout, stderr)) => Response::ok(
-                            req_id,
-                            &ContainerExecResponse {
-                                id: params.id,
-                                exit_code,
-                                stdout,
-                                stderr,
-                            },
-                        )?,
-                        Err(err) => Response::err(req_id, err),
-                    }
+                    )
+                });
+                let result = match cmd {
+                    Ok(cmd) => stream_command(&mut framed, &req_id, cmd).await?,
+                    Err(err) => Err(err),
+                };
+                match result {
+                    Ok(code) => Response::ok(req_id, &ContainerExecEvent::Exit(code))?,
+                    Err(err) => Response::err(req_id, err),
                 }
             }
             Action::ImageGc => match handle_image_gc(state_dir, &runtime, &image_service).await {
@@ -472,6 +450,102 @@ fn handle_container_kill(runtime: &ContainerExecutor, id: &str, signal: &str) ->
     runtime.kill(id, sig_num)
 }
 
+/// Runs `cmd`, sending its output to the client as it arrives. The outer error means that
+/// the client is gone; the inner one that the command could not be run.
+async fn stream_command(
+    framed: &mut Framed<UnixStream, TavikServerCodec>,
+    req_id: &str,
+    cmd: std::process::Command,
+) -> Result<Result<i32>> {
+    const CHUNK: usize = 32 * 1024;
+    // More than a pipe can hold by default, so output written before the exit always fits.
+    const MAX_AFTER_EXIT: usize = 1024 * 1024;
+
+    let mut child = match tokio::process::Command::from(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            return Ok(Err(TavikError::Execution(format!(
+                "Failed to run the exec helper: {}",
+                e
+            ))))
+        }
+    };
+    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        return Ok(Err(TavikError::Execution("Missing output pipes".into())));
+    };
+    let (mut out_buf, mut err_buf) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
+    let (mut out_open, mut err_open) = (true, true);
+    let mut status = None;
+    let mut after_exit = 0;
+
+    while status.is_none() || ((out_open || err_open) && after_exit < MAX_AFTER_EXIT) {
+        let event = tokio::select! {
+            biased;
+            // The client sends nothing during an exec, so this means that it disconnected.
+            // As with Docker, the command keeps running, but its output pipes close.
+            _ = framed.next() => {
+                return Err(TavikError::Protocol("Client left during exec".into()));
+            }
+            n = stdout.read(&mut out_buf), if out_open => match n? {
+                0 => { out_open = false; continue }
+                n => ContainerExecEvent::Stdout(out_buf[..n].to_vec()),
+            },
+            n = stderr.read(&mut err_buf), if err_open => match n? {
+                0 => { err_open = false; continue }
+                n => ContainerExecEvent::Stderr(err_buf[..n].to_vec()),
+            },
+            exit = child.wait(), if status.is_none() => { status = Some(exit?); continue }
+            // A background process can keep the pipes open after the command has exited.
+            _ = tokio::time::sleep(Duration::from_millis(100)), if status.is_some() => break,
+        };
+        if status.is_some() {
+            after_exit += CHUNK;
+        }
+        framed
+            .send(Response::ok(req_id.to_string(), &event)?)
+            .await?;
+    }
+
+    Ok(match status.and_then(|s| s.code()) {
+        Some(code) => Ok(code),
+        None => Err(TavikError::Execution(
+            "The command could not be run in the container".to_string(),
+        )),
+    })
+}
+
+fn handle_container_delete(
+    state_dir: &Path,
+    runtime: &ContainerExecutor,
+    id: &str,
+    force: bool,
+) -> Result<()> {
+    validate_container_id(id)?;
+    // Held until the bundle is gone too, so a new container cannot claim it.
+    let _claim = IdClaim::new(state_dir, id)?;
+    let bundle = state_dir.join("bundles").join(id);
+    match runtime.delete(id, force) {
+        Ok(()) => {}
+        // An earlier delete removed the container, but could not remove its bundle.
+        Err(TavikError::NotFound(_)) if bundle.exists() && !runtime.container_dir(id).exists() => {}
+        Err(e) => return Err(e),
+    }
+    if bundle.exists() {
+        remove_bundle(&bundle).map_err(|e| {
+            TavikError::Io(format!(
+                "Container '{}' deleted, but failed to remove its bundle {:?}: {}. Delete it again to retry",
+                id, bundle, e
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 async fn handle_image_gc(
     state_dir: &Path,
     runtime: &ContainerExecutor,
@@ -519,6 +593,7 @@ async fn handle_image_gc(
     }
 
     // Remove unused cached immutable image lowerdirs.
+    const GC_PREFIX: &str = ".gc-";
     let images_cache = state_dir.join("images");
     match fs::read_dir(&images_cache) {
         Ok(entries) => {
@@ -533,16 +608,27 @@ async fn handle_image_gc(
                 if !path.is_dir() {
                     continue;
                 }
-                if let Some(name) = entry.file_name().to_str() {
-                    if !name.starts_with('.') && !protected_manifests.contains(name) {
-                        fs::remove_dir_all(&path).map_err(|e| {
-                            TavikError::Io(format!(
-                                "Failed to remove cached image rootfs {:?}: {}",
-                                path, e
-                            ))
-                        })?;
-                    }
-                }
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                // Rename before removing, so that an interrupted GC cannot leave a partial
+                // root filesystem under a name that later runs would use.
+                let doomed = if name.starts_with(GC_PREFIX) {
+                    path
+                } else if name.starts_with('.') || protected_manifests.contains(name) {
+                    continue;
+                } else {
+                    let doomed = images_cache.join(format!("{}{}", GC_PREFIX, name));
+                    fs::rename(&path, &doomed)?;
+                    doomed
+                };
+                remove_tree(&doomed).map_err(|e| {
+                    TavikError::Io(format!(
+                        "Failed to remove cached image rootfs {:?}: {}",
+                        doomed, e
+                    ))
+                })?;
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -610,6 +696,13 @@ async fn handle_container_run(
         None => tavik_common::id::Id::generate(),
     };
     let _claim = IdClaim::new(state_dir, &id)?;
+    // `create` checks this too, but by then a bundle has been built for nothing.
+    if runtime.container_dir(&id).exists() {
+        return Err(TavikError::AlreadyExists(format!(
+            "Container '{}' already exists",
+            id
+        )));
+    }
 
     let lookup_ref = ImageReference::parse(&params.image)
         .map(|r| r.canonical())
@@ -716,7 +809,7 @@ async fn handle_container_run(
             match runtime.delete(&id, true) {
                 Ok(()) => {
                     if bundle_dir.exists() {
-                        if let Err(rm_err) = remove_managed_bundle(&bundle_dir) {
+                        if let Err(rm_err) = remove_bundle(&bundle_dir) {
                             return Err(TavikError::Execution(format!(
                                 "Failed to start container '{}' from image '{}': {}; runtime deleted, but failed to remove bundle {:?}: {}",
                                 id, resolved_ref, e, bundle_dir, rm_err
@@ -737,72 +830,6 @@ async fn handle_container_run(
     }
 }
 
-/// Removes a daemon-managed bundle directory, relaxing OverlayFS `work/`
-/// subdirectory permissions (which Linux creates with mode `0o000`) so
-/// rootless `remove_dir_all` can unlink it.
-fn remove_managed_bundle(bundle_dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        let work_dir = bundle_dir.join("work");
-        match fs::symlink_metadata(&work_dir) {
-            Ok(meta) if meta.file_type().is_dir() => {
-                relax_dir_perms_for_removal(&work_dir)?;
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(std::io::Error::new(
-                    e.kind(),
-                    format!("Failed to stat OverlayFS workdir {:?}: {}", work_dir, e),
-                ));
-            }
-        }
-    }
-    fs::remove_dir_all(bundle_dir)
-}
-
-#[cfg(unix)]
-fn relax_dir_perms_for_removal(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = fs::symlink_metadata(dir).map_err(|e| {
-        std::io::Error::new(
-            e.kind(),
-            format!("Failed to stat directory {:?} for removal: {}", dir, e),
-        )
-    })?;
-    if !meta.file_type().is_dir() {
-        return Ok(());
-    }
-    let mode = meta.permissions().mode();
-    if mode & 0o700 != 0o700 {
-        fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700)).map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!(
-                    "Failed to relax permissions on {:?} (mode {:o}) for removal: {}",
-                    dir, mode, e
-                ),
-            )
-        })?;
-    }
-    let entries = fs::read_dir(dir).map_err(|e| {
-        std::io::Error::new(
-            e.kind(),
-            format!("Failed to read directory {:?} for removal: {}", dir, e),
-        )
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!("Failed to iterate directory {:?} for removal: {}", dir, e),
-            )
-        })?;
-        relax_dir_perms_for_removal(&entry.path())?;
-    }
-    Ok(())
-}
-
 fn finish_failed_create(
     runtime: &ContainerExecutor,
     id: &str,
@@ -818,7 +845,7 @@ fn finish_failed_create(
         ));
     }
     if bundle_dir.exists() {
-        if let Err(rm_err) = remove_managed_bundle(bundle_dir) {
+        if let Err(rm_err) = remove_bundle(bundle_dir) {
             return TavikError::Execution(format!(
                 "Failed to create container '{}' from image '{}': {}; failed to remove bundle {:?}: {}",
                 id, resolved_ref, create_err, bundle_dir, rm_err
@@ -1063,18 +1090,97 @@ mod tests {
         assert!(err.to_string().contains("bad spec"));
     }
 
-    #[cfg(unix)]
     #[test]
-    fn test_remove_managed_bundle_handles_unreadable_workdir() {
-        use std::os::unix::fs::PermissionsExt;
-
+    fn test_delete_removes_bundle_left_by_failed_delete() {
         let temp = tempfile::tempdir().unwrap();
-        let bundle_dir = temp.path().join("bundle");
-        let nested_work = bundle_dir.join("work").join("work");
-        fs::create_dir_all(&nested_work).unwrap();
-        fs::set_permissions(&nested_work, fs::Permissions::from_mode(0o000)).unwrap();
+        let runtime = ContainerExecutor::new(temp.path().join("runtime")).unwrap();
+        let bundle = temp.path().join("bundles").join("c1");
+        fs::create_dir_all(bundle.join("upper")).unwrap();
 
-        remove_managed_bundle(&bundle_dir).expect("remove_managed_bundle must clear 0o000 workdir");
-        assert!(!bundle_dir.exists());
+        handle_container_delete(temp.path(), &runtime, "c1", false).unwrap();
+        assert!(!bundle.exists());
+        let err = handle_container_delete(temp.path(), &runtime, "c1", false).unwrap_err();
+        assert!(matches!(err, TavikError::NotFound(_)), "{}", err);
+    }
+
+    #[tokio::test]
+    async fn test_run_with_existing_id_leaves_no_bundle() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = ContainerExecutor::new(temp.path().join("runtime")).unwrap();
+        let store = ContentStore::new(temp.path().join("store")).unwrap();
+        fs::create_dir_all(runtime.container_dir("c1")).unwrap();
+        let params = ContainerRunParams {
+            id: Some("c1".to_string()),
+            image: "alpine".to_string(),
+            command: vec![],
+            env: Default::default(),
+            working_dir: None,
+            user: None,
+        };
+        let err = handle_container_run(
+            temp.path(),
+            &runtime,
+            &ImageService::new(Arc::new(store)),
+            &RegistryClient::new(),
+            params,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, TavikError::AlreadyExists(_)), "{}", err);
+        assert!(!temp.path().join("bundles").exists());
+    }
+
+    /// Runs a shell script through `stream_command`; returns its result and output.
+    async fn stream(script: &str) -> (Result<i32>, Vec<u8>, Vec<u8>) {
+        let (server, client) = UnixStream::pair().unwrap();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(script);
+        let task = tokio::spawn(async move {
+            let mut framed = Framed::new(server, TavikServerCodec::default());
+            stream_command(&mut framed, "r1", cmd).await.unwrap()
+        });
+        let mut framed = Framed::new(client, TavikClientCodec::default());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        while let Some(resp) = framed.next().await {
+            match serde_json::from_value(resp.unwrap().result.unwrap()).unwrap() {
+                ContainerExecEvent::Stdout(d) => out.extend(d),
+                ContainerExecEvent::Stderr(d) => err.extend(d),
+                ContainerExecEvent::Exit(_) => unreachable!("sent by the caller"),
+            }
+        }
+        (task.await.unwrap(), out, err)
+    }
+
+    #[tokio::test]
+    async fn test_stream_command() {
+        let (code, out, err) = stream("printf '\\377\\000x'; echo oops >&2; exit 3").await;
+        assert_eq!(code.unwrap(), 3);
+        assert_eq!(out, b"\xff\0x");
+        assert_eq!(err, b"oops\n");
+
+        // Larger than one protocol frame.
+        let (code, out, _) = stream("head -c 17000000 /dev/zero").await;
+        assert_eq!(code.unwrap(), 0);
+        assert_eq!(out.len(), 17_000_000);
+
+        // A background process that keeps the pipes open must not delay the result.
+        let started = std::time::Instant::now();
+        let (code, out, _) = stream("sleep 20 & echo done").await;
+        assert_eq!(code.unwrap(), 0);
+        assert_eq!(out, b"done\n");
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        // Death by signal is how the helper says that it could not run the command.
+        assert!(stream("kill -USR1 $$").await.0.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_stream_command_ends_when_client_leaves() {
+        let (server, client) = UnixStream::pair().unwrap();
+        drop(client);
+        let mut framed = Framed::new(server, TavikServerCodec::default());
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("5");
+        assert!(stream_command(&mut framed, "r1", cmd).await.is_err());
     }
 }

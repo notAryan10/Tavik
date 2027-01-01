@@ -84,14 +84,14 @@ enum Commands {
         #[arg(long)]
         cwd: Option<String>,
 
-        /// Extra environment variables (KEY=VALUE)
-        #[arg(long = "env")]
-        env: Vec<String>,
-
         /// Command and arguments to execute
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+
+    /// Internal: remove a bundle from inside its user namespace
+    #[command(name = "remove-bundle", hide = true)]
+    RemoveBundle { bundle: PathBuf },
 }
 
 fn parse_signal(sig: &str) -> i32 {
@@ -160,17 +160,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Exec {
             container_id,
             cwd,
-            env,
             command,
         } => {
-            let exit_code = tavik_runtime::init::run_exec(
+            // Passed in the environment, since other users can read the command line.
+            let env: Vec<String> = match std::env::var(tavik_runtime::executor::EXEC_ENV_VAR) {
+                Ok(json) => serde_json::from_str(&json)?,
+                Err(_) => Vec::new(),
+            };
+            match tavik_runtime::init::run_exec(
                 &executor,
                 &container_id,
                 cwd.as_deref(),
                 &env,
                 &command,
-            )?;
-            std::process::exit(exit_code);
+            ) {
+                Ok(exit_code) => std::process::exit(exit_code),
+                Err(e) => {
+                    eprintln!("tavikr exec: {}", e);
+                    // Every exit code can come from the command, but it can never make this
+                    // process die from a signal. So that means "the command did not run".
+                    #[cfg(unix)]
+                    unsafe {
+                        libc::raise(libc::SIGUSR1);
+                    }
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::RemoveBundle { bundle } => {
+            tavik_runtime::bundle::remove_bundle_in_userns(&bundle)?;
         }
     }
 

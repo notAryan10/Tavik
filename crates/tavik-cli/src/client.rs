@@ -2,7 +2,7 @@ use futures_util::{SinkExt, StreamExt};
 use std::path::{Path, PathBuf};
 use tavik_common::error::{Result, TavikError};
 use tavik_common::protocol::{
-    Action, ContainerExecParams, ContainerExecResponse, ContainerLogsResponse, ContainerRunParams,
+    Action, ContainerExecEvent, ContainerExecParams, ContainerLogsResponse, ContainerRunParams,
     GcSummary, ImageSummary, ProcessInfo, ProcessStartParams, Request, Response, TavikClientCodec,
 };
 use tavik_common::system::SystemInfo;
@@ -155,17 +155,41 @@ impl Client {
         serde_json::from_value(val).map_err(Into::into)
     }
 
-    pub async fn container_logs(&self, id: String) -> Result<ContainerLogsResponse> {
-        let val = self.send_action(Action::ContainerLogs { id }).await?;
+    pub async fn container_logs(
+        &self,
+        id: String,
+        stdout_offset: u64,
+        stderr_offset: u64,
+    ) -> Result<ContainerLogsResponse> {
+        let val = self
+            .send_action(Action::ContainerLogs {
+                id,
+                stdout_offset,
+                stderr_offset,
+            })
+            .await?;
         serde_json::from_value(val).map_err(Into::into)
     }
 
+    /// Passes output to `on_output` as it arrives, and returns the exit code.
     pub async fn container_exec(
         &self,
         params: ContainerExecParams,
-    ) -> Result<ContainerExecResponse> {
-        let val = self.send_action(Action::ContainerExec(params)).await?;
-        serde_json::from_value(val).map_err(Into::into)
+        mut on_output: impl FnMut(ContainerExecEvent),
+    ) -> Result<i32> {
+        let mut framed = self.connect().await?;
+        framed
+            .send(Request::new(Action::ContainerExec(params)))
+            .await?;
+        while let Some(resp) = framed.next().await {
+            match serde_json::from_value(resp?.result?)? {
+                ContainerExecEvent::Exit(code) => return Ok(code),
+                output => on_output(output),
+            }
+        }
+        Err(TavikError::Protocol(
+            "Daemon closed the connection before the command finished".to_string(),
+        ))
     }
 
     pub async fn image_gc(&self) -> Result<GcSummary> {

@@ -9,6 +9,7 @@ use bytes::Bytes;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tracing::debug;
 
@@ -41,6 +42,9 @@ impl RegistryClient {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::limited(10))
+            .connect_timeout(Duration::from_secs(30))
+            // Time without any data, not total time, so slow downloads still finish.
+            .read_timeout(Duration::from_secs(60))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let auth = AuthManager::new(http.clone());

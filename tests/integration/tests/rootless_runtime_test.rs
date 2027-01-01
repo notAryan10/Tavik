@@ -1004,18 +1004,16 @@ mod linux_rootless_tests {
         .unwrap();
 
         let id = "rootless-restart-01";
+        // Not `output()`: the supervisor keeps its caller's stdout and stderr open, so waiting
+        // for them to close would block until the container exits.
         let tavikr = |args: &[&std::ffi::OsStr]| {
-            let output = std::process::Command::new(tavikr_path())
+            let status = std::process::Command::new(tavikr_path())
                 .arg("--root")
                 .arg(&state_dir)
                 .args(args)
-                .output()
+                .status()
                 .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            assert!(status.success(), "tavikr {:?}: {}", args, status);
         };
         tavikr(&[
             "create".as_ref(),

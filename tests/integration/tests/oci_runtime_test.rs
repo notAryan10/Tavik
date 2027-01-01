@@ -795,7 +795,7 @@ fn test_privilege_transition_uid_gid_and_groups() {
                 "/bin/busybox".to_string(),
                 "sh".to_string(),
                 "-c".to_string(),
-                "/bin/busybox id > /tmp/id.txt; sleep 1".to_string(),
+                "/bin/busybox id > /tmp/id.txt; sleep 10".to_string(),
             ];
         }
 
@@ -835,6 +835,21 @@ fn test_privilege_transition_uid_gid_and_groups() {
             id_output.contains("groups=") && id_output.contains("1001"),
             "Expected supplementary group 1001 in id output, got: {:?}",
             id_output
+        );
+
+        let (code, exec_id, stderr) = executor
+            .exec(
+                container_id,
+                &["/bin/busybox".to_string(), "id".to_string()],
+                &[],
+                None,
+            )
+            .unwrap();
+        assert_eq!(code, 0, "exec stderr: {}", stderr);
+        assert_eq!(
+            exec_id.trim(),
+            id_output,
+            "exec must run as the container user"
         );
 
         let _ = executor.kill(container_id, 9);

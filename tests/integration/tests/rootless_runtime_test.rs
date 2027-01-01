@@ -1201,6 +1201,98 @@ mod linux_rootless_tests {
         executor.delete(id, false).unwrap();
     }
 
+    /// An exec'd command must be confined exactly like the container's init process.
+    #[test]
+    fn test_rootless_exec_matches_init_restrictions() {
+        const STATUS: &str =
+            "/bin/busybox grep -E '^(Uid|Gid|Groups|Cap|NoNewPrivs|Seccomp)' /proc/self/status";
+
+        let temp = tempdir().unwrap();
+        let bundle_dir = temp.path().join("bundle");
+        let rootfs = copy_busybox_rootfs(&bundle_dir);
+        let mapping = |host_id| {
+            vec![LinuxIdMapping {
+                container_id: 0,
+                host_id,
+                size: 1,
+            }]
+        };
+        let sh = |script: String| {
+            vec![
+                "/bin/busybox".to_string(),
+                "sh".to_string(),
+                "-c".to_string(),
+                script,
+            ]
+        };
+        let mut spec = base_rootless_spec(
+            mapping(unsafe { libc::geteuid() }),
+            mapping(unsafe { libc::getegid() }),
+            User {
+                uid: 0,
+                gid: 0,
+                additional_gids: vec![],
+            },
+            sh(format!(
+                "{STATUS} > /tmp/s && /bin/busybox mv /tmp/s /tmp/status; /bin/busybox sleep 30"
+            )),
+        );
+        let proc = spec.process.as_mut().unwrap();
+        proc.cwd = "/tmp".to_string();
+        proc.env.push("FROM_SPEC=yes".to_string());
+        let caps = vec!["CAP_CHOWN".to_string()];
+        proc.capabilities = Some(tavik_runtime::LinuxCapabilities {
+            bounding: caps.clone(),
+            effective: caps.clone(),
+            permitted: caps,
+            inheritable: vec![],
+            ambient: vec![],
+        });
+        fs::write(
+            bundle_dir.join("config.json"),
+            serde_json::to_string_pretty(&spec).unwrap(),
+        )
+        .unwrap();
+
+        let executor = ContainerExecutor::new(temp.path().join("state")).unwrap();
+        let id = "rootless-exec-confined";
+        executor.create(id, &bundle_dir).unwrap();
+        executor.start(id).unwrap();
+        let status_file = rootfs.join("tmp/status");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !status_file.exists() {
+            assert!(Instant::now() < deadline, "init did not write its status");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let (code, stdout, stderr) = executor
+            .exec(id, &sh(STATUS.to_string()), &[], None)
+            .unwrap();
+        assert_eq!(code, 0, "stderr: {}", stderr);
+        assert!(stdout.contains("NoNewPrivs:\t1"), "{}", stdout);
+        assert!(stdout.contains("CapEff:\t0000000000000001"), "{}", stdout);
+        assert_eq!(stdout, fs::read_to_string(&status_file).unwrap());
+
+        let (code, stdout, stderr) = executor
+            .exec(
+                id,
+                &sh("pwd; /bin/busybox env".to_string()),
+                &[("EXTRA".to_string(), "1".to_string())],
+                None,
+            )
+            .unwrap();
+        assert_eq!(code, 0, "stderr: {}", stderr);
+        assert!(stdout.starts_with("/tmp\n"), "{}", stdout);
+        assert!(stdout.contains("FROM_SPEC=yes"), "{}", stdout);
+        assert!(stdout.contains("EXTRA=1"), "{}", stdout);
+        // Cargo always sets this for tests, so it stands in for a daemon secret.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        assert!(!stdout.contains("CARGO_MANIFEST_DIR"), "{}", stdout);
+
+        executor.delete(id, true).unwrap();
+        assert!(executor.exec(id, &sh("true".into()), &[], None).is_err());
+    }
+
     fn relax_dir_perms(dir: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let meta = fs::symlink_metadata(dir)?;

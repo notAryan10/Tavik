@@ -175,6 +175,25 @@ impl ContainerExecutor {
         Ok((read_opt("stdout.log")?, read_opt("stderr.log")?))
     }
 
+    /// Returns the state and verified init identity of a running container. Unlike
+    /// `load_state`, this detects a PID that now belongs to another process.
+    pub(crate) fn running_init(&self, id: &str) -> Result<(ContainerState, ProcessIdentity)> {
+        let state = self.load_state(id)?;
+        if state.status != ContainerStatus::Running {
+            return Err(TavikError::InvalidState(format!(
+                "Cannot exec in container '{}': status is '{}' (expected 'running')",
+                id, state.status
+            )));
+        }
+        match self.load_init_identity(id, &state)? {
+            Some(identity) if identity.is_alive()? => Ok((state, identity)),
+            _ => Err(TavikError::InvalidState(format!(
+                "Cannot exec in container '{}': its init process is gone",
+                id
+            ))),
+        }
+    }
+
     /// Executes an additional command inside a running container's namespaces
     /// via the standalone `tavikr exec` helper. Returns `(exit_code, stdout, stderr)`.
     pub fn exec(
@@ -197,19 +216,8 @@ impl ContainerExecutor {
             }
         }
 
-        let state = self.load_state(id)?;
-        if state.status != ContainerStatus::Running {
-            return Err(TavikError::InvalidState(format!(
-                "Cannot exec in container '{}': status is '{}' (expected 'running')",
-                id, state.status
-            )));
-        }
-        let pid = state.pid.ok_or_else(|| {
-            TavikError::InvalidState(format!(
-                "Cannot exec in container '{}': missing init PID",
-                id
-            ))
-        })?;
+        // The helper checks this again; doing it here too gives callers a proper error.
+        self.running_init(id)?;
 
         #[cfg(target_os = "linux")]
         {
@@ -220,15 +228,16 @@ impl ContainerExecutor {
             })?;
 
             let mut cmd = std::process::Command::new(helper);
-            cmd.arg("--root").arg(&self.state_dir);
-            cmd.arg("exec").arg("--pid").arg(pid.to_string());
+            // Nothing from the daemon's environment may reach the container.
+            cmd.env_clear();
+            cmd.arg("--root").arg(&self.state_dir).arg("exec");
             if let Some(cwd) = working_dir {
                 cmd.arg("--cwd").arg(cwd);
             }
             for (k, v) in env {
                 cmd.arg("--env").arg(format!("{}={}", k, v));
             }
-            cmd.arg("--").args(command);
+            cmd.arg("--").arg(id).args(command);
 
             let output = cmd.output().map_err(|e| {
                 TavikError::Execution(format!("Failed to run 'tavikr exec': {}", e))
@@ -242,7 +251,7 @@ impl ContainerExecutor {
 
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (pid, env, working_dir);
+            let _ = (env, working_dir);
             Err(TavikError::Execution(
                 "Container exec requires Linux namespaces (setns)".to_string(),
             ))
@@ -1654,6 +1663,40 @@ mod tests {
         // Delete container
         executor.delete(container_id, false).unwrap();
         assert!(executor.load_state(container_id).is_err());
+    }
+
+    #[test]
+    fn test_exec_rejects_reused_pid() {
+        let temp = tempdir().unwrap();
+        let executor = ContainerExecutor::new(temp.path().to_path_buf()).unwrap();
+        // A live process (this one), but not the one recorded as the container's init.
+        let real = ProcessIdentity::from_pid(std::process::id()).unwrap();
+        let stale = ProcessIdentity::new(real.pid, real.start_time + 1);
+        let dir = executor.container_dir("c1");
+        fs::create_dir_all(&dir).unwrap();
+        stale.save_to(&dir.join("container.identity")).unwrap();
+        let state = ContainerState {
+            oci_version: "1.2.0".to_string(),
+            id: "c1".to_string(),
+            status: ContainerStatus::Running,
+            pid: Some(stale.pid),
+            bundle: temp.path().join("bundle"),
+            annotations: std::collections::HashMap::from([(
+                "io.tavik.init.start_time".to_string(),
+                stale.start_time.to_string(),
+            )]),
+            created_at: chrono::Utc::now(),
+        };
+        fs::write(
+            dir.join("state.json"),
+            serde_json::to_string(&state).unwrap(),
+        )
+        .unwrap();
+
+        let err = executor
+            .exec("c1", &["true".to_string()], &[], None)
+            .unwrap_err();
+        assert!(err.to_string().contains("init process is gone"), "{}", err);
     }
 
     #[test]

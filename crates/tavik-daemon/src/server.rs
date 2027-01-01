@@ -1,7 +1,8 @@
 use futures_util::{SinkExt, StreamExt};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tavik_common::constants::ENGINE_VERSION;
 use tavik_common::error::{Result, TavikError};
 use tavik_common::protocol::{
@@ -206,7 +207,9 @@ async fn handle_connection(
                 if let Err(err) = validate_container_id(&id) {
                     Response::err(req_id, err)
                 } else {
-                    match runtime.create(&id, Path::new(&bundle)) {
+                    let created = IdClaim::new(state_dir, &id)
+                        .and_then(|_claim| runtime.create(&id, Path::new(&bundle)));
+                    match created {
                         Ok(state) => Response::ok(req_id, &state)?,
                         Err(err) => Response::err(req_id, err),
                     }
@@ -254,7 +257,13 @@ async fn handle_connection(
                 if let Err(err) = validate_container_id(&id) {
                     Response::err(req_id, err)
                 } else {
-                    match runtime.delete(&id, force) {
+                    // Held until the bundle is gone too, so a new container cannot claim it.
+                    let claim = IdClaim::new(state_dir, &id);
+                    let deleted = match &claim {
+                        Ok(_) => runtime.delete(&id, force),
+                        Err(err) => Err(TavikError::InvalidState(err.to_string())),
+                    };
+                    match deleted {
                         Ok(()) => {
                             let managed_bundle = state_dir.join("bundles").join(&id);
                             if managed_bundle.exists() {
@@ -557,6 +566,35 @@ async fn handle_image_gc(
     })
 }
 
+/// Exclusive claim on a container ID while it is being created or deleted.
+/// A second claim fails instead of waiting. Released on drop.
+#[derive(Debug)]
+struct IdClaim(PathBuf);
+
+static CLAIMED_IDS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+impl IdClaim {
+    fn new(state_dir: &Path, id: &str) -> Result<Self> {
+        // Keyed by path, so daemons with different state directories do not interfere.
+        let key = state_dir.join(id);
+        let mut claimed = CLAIMED_IDS.lock().unwrap_or_else(|e| e.into_inner());
+        if !claimed.insert(key.clone()) {
+            return Err(TavikError::InvalidState(format!(
+                "Container '{}' is already being created or deleted",
+                id
+            )));
+        }
+        Ok(Self(key))
+    }
+}
+
+impl Drop for IdClaim {
+    fn drop(&mut self) {
+        let mut claimed = CLAIMED_IDS.lock().unwrap_or_else(|e| e.into_inner());
+        claimed.remove(&self.0);
+    }
+}
+
 async fn handle_container_run(
     state_dir: &Path,
     runtime: &ContainerExecutor,
@@ -571,6 +609,7 @@ async fn handle_container_run(
         }
         None => tavik_common::id::Id::generate(),
     };
+    let _claim = IdClaim::new(state_dir, &id)?;
 
     let lookup_ref = ImageReference::parse(&params.image)
         .map(|r| r.canonical())
@@ -651,9 +690,8 @@ async fn handle_container_run(
     {
         Ok(info) => info,
         Err(e) => {
-            if bundle_dir.exists() {
-                let _ = remove_managed_bundle(&bundle_dir);
-            }
+            // Renaming into `bundle_dir` is the last step of a successful build, so
+            // anything there now belongs to another container. Never remove it here.
             return Err(TavikError::Execution(format!(
                 "Failed to prepare OverlayFS bundle for '{}' from '{}': {}",
                 id, resolved_ref, e
@@ -969,6 +1007,17 @@ mod tests {
         let runtime = ContainerExecutor::new(temp.path().join("runtime")).unwrap();
         assert!(handle_container_stop(&runtime, "../escape", None, None).is_err());
         assert!(handle_container_kill(&runtime, "a/b", "SIGTERM").is_err());
+    }
+
+    #[test]
+    fn test_id_claim_is_exclusive_until_dropped() {
+        let (a, b) = (Path::new("/claims-a"), Path::new("/claims-b"));
+        let claim = IdClaim::new(a, "c1").unwrap();
+        assert!(IdClaim::new(a, "c1").is_err());
+        assert!(IdClaim::new(a, "c2").is_ok());
+        assert!(IdClaim::new(b, "c1").is_ok());
+        drop(claim);
+        assert!(IdClaim::new(a, "c1").is_ok());
     }
 
     #[test]

@@ -3,6 +3,7 @@ use crate::ProcessIdentity;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tavik_common::error::{Result, TavikError};
+use tavik_common::protocol::ContainerLogsResponse;
 #[allow(unused_imports)]
 use tracing::{info, warn};
 
@@ -86,6 +87,12 @@ impl Drop for StateLock {
         }
     }
 }
+
+/// Environment variable that carries `tavikr exec`'s extra variables as a JSON array.
+pub const EXEC_ENV_VAR: &str = "TAVIK_EXEC_ENV";
+
+/// Most bytes of each stream in one log response.
+const LOG_CHUNK_BYTES: u64 = 256 * 1024;
 
 pub struct ContainerExecutor {
     state_dir: PathBuf,
@@ -194,25 +201,83 @@ impl ContainerExecutor {
         }
     }
 
-    /// Executes an additional command inside a running container's namespaces
-    /// via the standalone `tavikr exec` helper. Returns `(exit_code, stdout, stderr)`.
-    pub fn exec(
+    /// Reads the next chunk of each log stream, starting at the given byte offsets.
+    pub fn read_logs(
+        &self,
+        id: &str,
+        stdout_offset: u64,
+        stderr_offset: u64,
+    ) -> Result<ContainerLogsResponse> {
+        // Check the state first: whatever a stopped container wrote is then in the files.
+        let state = self.load_state(id)?;
+        let running = match state.status {
+            ContainerStatus::Running => true,
+            ContainerStatus::Stopped | ContainerStatus::CleanupPending => false,
+            // Nothing will ever start this container if its supervisor is gone.
+            _ => match self.load_supervisor_identity(id, &state) {
+                Ok(Some(supervisor)) => supervisor.is_alive().unwrap_or(true),
+                _ => true,
+            },
+        };
+
+        let mut more = false;
+        let mut read = |name: &str, offset: u64| -> Result<Vec<u8>> {
+            use std::io::{Read, Seek};
+            let mut chunk = Vec::new();
+            let mut len = 0;
+            match fs::File::open(self.container_dir(id).join(name)) {
+                Ok(mut file) => {
+                    len = file.metadata()?.len();
+                    file.seek(std::io::SeekFrom::Start(offset))?;
+                    file.take(LOG_CHUNK_BYTES).read_to_end(&mut chunk)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            if offset > len {
+                return Err(TavikError::InvalidState(format!(
+                    "Log of container '{}' was replaced while reading it",
+                    id
+                )));
+            }
+            more |= offset + (chunk.len() as u64) < len;
+            Ok(chunk)
+        };
+        let stdout = read("stdout.log", stdout_offset)?;
+        let stderr = read("stderr.log", stderr_offset)?;
+        Ok(ContainerLogsResponse {
+            stdout,
+            stderr,
+            more,
+            running,
+        })
+    }
+
+    /// Prepares the `tavikr exec` helper, which runs `command` inside a running container.
+    /// It exits with the command's exit code, or dies from a signal if it could not run it.
+    pub fn exec_command(
         &self,
         id: &str,
         command: &[String],
         env: &[(String, String)],
         working_dir: Option<&str>,
-    ) -> Result<(i32, String, String)> {
+    ) -> Result<std::process::Command> {
         if command.is_empty() {
             return Err(TavikError::Config(
                 "Exec command cannot be empty".to_string(),
             ));
         }
-        for arg in command {
-            if arg.contains('\0') {
-                return Err(TavikError::Config(
-                    "Exec command argument contains NUL byte".to_string(),
-                ));
+        if command.iter().any(|arg| arg.contains('\0')) {
+            return Err(TavikError::Config(
+                "Exec command argument contains NUL byte".to_string(),
+            ));
+        }
+        for (k, v) in env {
+            if k.is_empty() || k.contains(['=', '\0']) || v.contains('\0') {
+                return Err(TavikError::Config(format!(
+                    "Invalid exec environment variable {:?}",
+                    k
+                )));
             }
         }
 
@@ -226,35 +291,51 @@ impl ContainerExecutor {
                     "Dedicated 'tavikr' runtime helper binary not found for exec.".to_string(),
                 )
             })?;
+            let env: Vec<String> = env.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
 
-            let mut cmd = std::process::Command::new(helper);
+            let mut cmd = std::process::Command::new(sealed_helper(&helper)?);
             // Nothing from the daemon's environment may reach the container.
             cmd.env_clear();
+            cmd.env(EXEC_ENV_VAR, serde_json::to_string(&env)?);
             cmd.arg("--root").arg(&self.state_dir).arg("exec");
             if let Some(cwd) = working_dir {
                 cmd.arg("--cwd").arg(cwd);
             }
-            for (k, v) in env {
-                cmd.arg("--env").arg(format!("{}={}", k, v));
-            }
             cmd.arg("--").arg(id).args(command);
-
-            let output = cmd.output().map_err(|e| {
-                TavikError::Execution(format!("Failed to run 'tavikr exec': {}", e))
-            })?;
-
-            let exit_code = output.status.code().unwrap_or(1);
-            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-            Ok((exit_code, stdout, stderr))
+            Ok(cmd)
         }
 
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (env, working_dir);
+            let _ = working_dir;
             Err(TavikError::Execution(
                 "Container exec requires Linux namespaces (setns)".to_string(),
             ))
+        }
+    }
+
+    /// Runs a command inside a running container and collects all of its output.
+    /// Returns `(exit_code, stdout, stderr)`.
+    pub fn exec(
+        &self,
+        id: &str,
+        command: &[String],
+        env: &[(String, String)],
+        working_dir: Option<&str>,
+    ) -> Result<(i32, String, String)> {
+        let output = self
+            .exec_command(id, command, env, working_dir)?
+            .output()
+            .map_err(|e| TavikError::Execution(format!("Failed to run 'tavikr exec': {}", e)))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        match output.status.code() {
+            Some(code) => Ok((code, stdout, stderr)),
+            None => Err(TavikError::Execution(format!(
+                "Could not run the command in container '{}': {}",
+                id,
+                stderr.trim()
+            ))),
         }
     }
 
@@ -292,7 +373,7 @@ impl ContainerExecutor {
         // Reconcile PID liveness if running and process is dead
         if state.status == ContainerStatus::Running {
             if let Some(pid) = state.pid {
-                if !is_pid_alive(pid) {
+                if !is_init_alive(&state, pid) {
                     return self.reconcile_dead_process(id, pid);
                 }
             }
@@ -327,7 +408,7 @@ impl ContainerExecutor {
 
         if state.status == ContainerStatus::Running
             && state.pid == Some(expected_pid)
-            && !is_pid_alive(expected_pid)
+            && !is_init_alive(&state, expected_pid)
         {
             #[cfg(target_os = "linux")]
             {
@@ -472,6 +553,11 @@ impl ContainerExecutor {
         );
 
         fs::create_dir_all(&container_dir)?;
+        // Without a state file the directory could not be deleted again.
+        let discard_dir = |e| {
+            let _ = fs::remove_dir_all(&container_dir);
+            e
+        };
 
         let initial_state = ContainerState {
             oci_version: spec.oci_version.clone(),
@@ -483,7 +569,7 @@ impl ContainerExecutor {
             created_at: chrono::Utc::now(),
         };
 
-        self.save_state(&initial_state)?;
+        self.save_state(&initial_state).map_err(discard_dir)?;
 
         // Platform-specific container init creation
         let _final_state = match self.platform_create(
@@ -1573,7 +1659,7 @@ impl ContainerExecutor {
 }
 
 #[cfg(target_os = "linux")]
-fn find_tavikr_binary() -> Option<PathBuf> {
+pub(crate) fn find_tavikr_binary() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("TAVIKR_PATH") {
         let p = PathBuf::from(path);
         if p.exists() {
@@ -1608,6 +1694,64 @@ fn find_tavikr_binary() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Like `is_pid_alive`, but false if the PID now belongs to a different process. A zombie
+/// still counts as alive, since its supervisor is about to record the exit.
+fn is_init_alive(state: &ContainerState, pid: u32) -> bool {
+    let recorded = state
+        .annotations
+        .get("io.tavik.init.start_time")
+        .and_then(|t| t.parse::<u64>().ok());
+    is_pid_alive(pid)
+        && match (recorded, ProcessIdentity::from_pid(pid)) {
+            (Some(recorded), Ok(current)) => current.start_time == recorded,
+            _ => true,
+        }
+}
+
+/// Returns a path to a sealed in-memory copy of `helper`, valid in this process and its
+/// children. The exec helper enters containers, whose processes can then reach its
+/// executable through `/proc`; this keeps them away from the real file (CVE-2019-5736).
+#[cfg(target_os = "linux")]
+fn sealed_helper(helper: &Path) -> Result<PathBuf> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    const MFD_EXEC: libc::c_uint = 0x10;
+    static COPY: std::sync::Mutex<Option<fs::File>> = std::sync::Mutex::new(None);
+
+    let fd_path = |file: &fs::File| PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    let mut copy = COPY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(file) = copy.as_ref() {
+        return Ok(fd_path(file));
+    }
+
+    let os_err = |what: &str| {
+        TavikError::Execution(format!(
+            "Failed to {} the exec helper: {}",
+            what,
+            std::io::Error::last_os_error()
+        ))
+    };
+    let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+    let create = |flags| unsafe { libc::memfd_create(c"tavikr".as_ptr(), flags) };
+    let mut fd = create(flags | MFD_EXEC);
+    if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+        fd = create(flags); // Linux < 6.3 does not know MFD_EXEC.
+    }
+    if fd < 0 {
+        return Err(os_err("create a copy of"));
+    }
+    let mut writable = unsafe { fs::File::from_raw_fd(fd) };
+    std::io::copy(&mut fs::File::open(helper)?, &mut writable)?;
+    let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+    if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } != 0 {
+        return Err(os_err("seal"));
+    }
+    // A file that is open for writing cannot be executed, so keep a read-only descriptor.
+    let readonly = fs::File::open(fd_path(&writable))?;
+    let path = fd_path(&readonly);
+    *copy = Some(readonly);
+    Ok(path)
 }
 
 fn is_pid_alive(pid: u32) -> bool {
@@ -1693,10 +1837,44 @@ mod tests {
         )
         .unwrap();
 
-        let err = executor
-            .exec("c1", &["true".to_string()], &[], None)
-            .unwrap_err();
-        assert!(err.to_string().contains("init process is gone"), "{}", err);
+        let exec = || executor.exec("c1", &["true".to_string()], &[], None);
+        let identity = executor.load_init_identity("c1", &state).unwrap().unwrap();
+        assert!(!identity.is_alive().unwrap());
+        let err = exec().unwrap_err();
+        assert!(err.to_string().contains("status is 'stopped'"), "{}", err);
+        assert_eq!(
+            executor.load_state("c1").unwrap().status,
+            ContainerStatus::Stopped
+        );
+    }
+
+    #[test]
+    fn test_read_logs_in_chunks() {
+        let temp = tempdir().unwrap();
+        let executor = ContainerExecutor::new(temp.path().to_path_buf()).unwrap();
+        let dir = executor.container_dir("c1");
+        fs::create_dir_all(&dir).unwrap();
+        let state = ContainerState {
+            oci_version: "1.2.0".to_string(),
+            id: "c1".to_string(),
+            status: ContainerStatus::CleanupPending,
+            pid: None,
+            bundle: temp.path().join("bundle"),
+            annotations: Default::default(),
+            created_at: chrono::Utc::now(),
+        };
+        executor.save_state(&state).unwrap();
+        // Not valid UTF-8, and longer than one chunk.
+        let log: Vec<u8> = (0..LOG_CHUNK_BYTES + 10).map(|i| i as u8).collect();
+        fs::write(dir.join("stdout.log"), &log).unwrap();
+
+        let first = executor.read_logs("c1", 0, 0).unwrap();
+        assert!(first.more && !first.running && first.stderr.is_empty());
+        let offset = first.stdout.len() as u64;
+        let second = executor.read_logs("c1", offset, 0).unwrap();
+        assert!(!second.more);
+        assert_eq!([first.stdout, second.stdout].concat(), log);
+        assert!(executor.read_logs("c1", log.len() as u64 + 1, 0).is_err());
     }
 
     #[test]

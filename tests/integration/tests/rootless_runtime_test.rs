@@ -3,6 +3,7 @@ mod linux_rootless_tests {
     use std::fs;
     use std::path::Path;
     use std::time::{Duration, Instant};
+    use tavik_runtime::bundle::remove_bundle;
     use tavik_runtime::spec::{
         Linux, LinuxIdMapping, LinuxNamespace, LinuxNamespaceType, Mount, Process, Root, User,
     };
@@ -575,7 +576,7 @@ mod linux_rootless_tests {
                 "/bin/busybox".to_string(),
                 "sh".to_string(),
                 "-c".to_string(),
-                "echo pid=$$ uid=$(/bin/busybox id -u) gid=$(/bin/busybox id -g) groups=$(/bin/busybox id -G) > /tmp/out; /bin/busybox cat /proc/self/uid_map > /tmp/uid_map".to_string(),
+                "echo pid=$$ uid=$(/bin/busybox id -u) gid=$(/bin/busybox id -g) groups=$(/bin/busybox id -G) > /tmp/out; /bin/busybox cat /proc/self/uid_map > /tmp/uid_map; /bin/busybox mkdir /tmp/private; echo x > /tmp/private/f".to_string(),
             ],
         );
         fs::write(
@@ -616,6 +617,11 @@ mod linux_rootless_tests {
 
         executor.delete(id, false).unwrap();
         assert!(!state_dir.join(id).exists());
+
+        // We cannot remove a subordinate user's directory ourselves, only inside the userns.
+        assert!(fs::remove_dir_all(rootfs.join("tmp/private")).is_err());
+        remove_bundle(&bundle_dir).unwrap();
+        assert!(!bundle_dir.exists());
     }
 
     #[test]
@@ -858,10 +864,8 @@ mod linux_rootless_tests {
         );
 
         // Delete container A and its bundle before starting container B.
-        // Linux OverlayFS creates `work/work` with mode 0o000; relax perms before rootless removal.
         executor.delete(id_a, false).unwrap();
-        relax_dir_perms(&bundle_a.join("work")).unwrap();
-        fs::remove_dir_all(&bundle_a).unwrap();
+        remove_bundle(&bundle_a).unwrap();
 
         executor.create(id_b, &bundle_b).unwrap();
         executor.start(id_b).unwrap();
@@ -892,7 +896,7 @@ mod linux_rootless_tests {
         );
 
         executor.delete(id_b, false).unwrap();
-        relax_dir_perms(&bundle_b.join("work")).unwrap();
+        remove_bundle(&bundle_b).unwrap();
     }
 
     #[test]
@@ -934,7 +938,13 @@ mod linux_rootless_tests {
 
         let executor = ContainerExecutor::new(state_dir.clone()).unwrap();
         let id = "rootless-stale-sock";
-        executor.create(id, &bundle_dir).unwrap();
+        let created = executor.create(id, &bundle_dir).unwrap();
+        let init = executor.load_init_identity(id, &created).unwrap().unwrap();
+        let supervisor = executor
+            .load_supervisor_identity(id, &created)
+            .unwrap()
+            .unwrap();
+        assert!(init.is_alive().unwrap() && supervisor.is_alive().unwrap());
 
         // Replace control.sock with a dead bound Unix socket (no active listener).
         let sock_path = executor.container_dir(id).join("control.sock");
@@ -947,10 +957,17 @@ mod linux_rootless_tests {
         executor.delete(id, true).unwrap();
         assert!(!executor.container_dir(id).exists());
         assert!(executor.list().unwrap().is_empty());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while init.is_alive().unwrap() || supervisor.is_alive().unwrap() {
+            assert!(Instant::now() < deadline, "delete left processes running");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
+    /// The process that creates and starts the container exits, as a daemon would when it
+    /// restarts. The container must keep running, and a new process must be able to stop it.
     #[test]
-    fn test_rootless_daemon_restart_reloads_and_stops_container() {
+    fn test_rootless_container_outlives_its_creator() {
         let temp = tempdir().unwrap();
         let state_dir = temp.path().join("state");
         let bundle_dir = temp.path().join("bundle");
@@ -987,21 +1004,34 @@ mod linux_rootless_tests {
         .unwrap();
 
         let id = "rootless-restart-01";
-        let initial_pid = {
-            let executor1 = ContainerExecutor::new(state_dir.clone()).unwrap();
-            executor1.create(id, &bundle_dir).unwrap();
-            let started = executor1.start(id).unwrap();
-            assert_eq!(started.status, ContainerStatus::Running);
-            started.pid
+        let tavikr = |args: &[&std::ffi::OsStr]| {
+            let output = std::process::Command::new(tavikr_path())
+                .arg("--root")
+                .arg(&state_dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         };
+        tavikr(&[
+            "create".as_ref(),
+            id.as_ref(),
+            "--bundle".as_ref(),
+            bundle_dir.as_ref(),
+        ]);
+        tavikr(&["start".as_ref(), id.as_ref()]);
 
-        // Simulate daemon restart by constructing a fresh executor over the same state_dir.
-        let executor2 = ContainerExecutor::new(state_dir).unwrap();
+        let executor2 = ContainerExecutor::new(state_dir.clone()).unwrap();
         let listed = executor2.list().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, id);
         assert_eq!(listed[0].status, ContainerStatus::Running);
-        assert_eq!(listed[0].pid, initial_pid);
+        let init = executor2.load_init_identity(id, &listed[0]).unwrap();
+        assert!(init.unwrap().is_alive().unwrap());
 
         let stopped = executor2
             .stop(id, Some(15), Some(Duration::from_secs(5)))
@@ -1013,7 +1043,7 @@ mod linux_rootless_tests {
     }
 
     #[test]
-    fn test_rootless_overlayfs_state_retained_and_delete_retry() {
+    fn test_rootless_overlayfs_state_retained_and_repeated_delete_errors() {
         let temp = tempdir().unwrap();
         let state_dir = temp.path().join("state");
         let lower_bundle = temp.path().join("lower_bundle");
@@ -1050,7 +1080,8 @@ mod linux_rootless_tests {
                 "/bin/busybox".to_string(),
                 "sh".to_string(),
                 "-c".to_string(),
-                "echo retained-value > /persisted.txt".to_string(),
+                "echo retained-value > /persisted.txt; mkdir /ro; echo x > /ro/f; chmod 555 /ro"
+                    .to_string(),
             ],
         );
         spec.annotations.insert(
@@ -1105,8 +1136,8 @@ mod linux_rootless_tests {
         );
         assert!(executor2.list().unwrap().is_empty());
 
-        relax_dir_perms(&work).unwrap();
-        fs::remove_dir_all(&bundle_dir).unwrap();
+        remove_bundle(&bundle_dir).unwrap();
+        assert!(!bundle_dir.exists());
     }
 
     #[test]
@@ -1289,23 +1320,30 @@ mod linux_rootless_tests {
         assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
         assert!(!stdout.contains("CARGO_MANIFEST_DIR"), "{}", stdout);
 
+        // A missing command is the command's failure; a broken setup is an error.
+        let missing = ["/no/such/command".to_string()];
+        assert_eq!(executor.exec(id, &missing, &[], None).unwrap().0, 127);
+        let config = bundle_dir.join("config.json");
+        fs::rename(&config, bundle_dir.join("moved")).unwrap();
+        let err = executor
+            .exec(id, &sh("true".into()), &[], None)
+            .unwrap_err();
+        assert!(err.to_string().contains("config.json"), "{}", err);
+        fs::rename(bundle_dir.join("moved"), &config).unwrap();
+
         executor.delete(id, true).unwrap();
         assert!(executor.exec(id, &sh("true".into()), &[], None).is_err());
     }
 
-    fn relax_dir_perms(dir: &Path) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = fs::symlink_metadata(dir)?;
-        if !meta.file_type().is_dir() {
-            return Ok(());
+    /// Finds the helper the same way as the runtime does for tests.
+    fn tavikr_path() -> std::path::PathBuf {
+        if let Some(path) = std::env::var_os("TAVIKR_PATH") {
+            return path.into();
         }
-        let mode = meta.permissions().mode();
-        if mode & 0o700 != 0o700 {
-            fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700))?;
-        }
-        for entry in fs::read_dir(dir)? {
-            relax_dir_perms(&entry?.path())?;
-        }
-        Ok(())
+        let exe = std::env::current_exe().unwrap();
+        exe.ancestors()
+            .map(|dir| dir.join("tavikr"))
+            .find(|path| path.is_file())
+            .expect("build tavikr first")
     }
 }

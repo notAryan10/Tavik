@@ -21,12 +21,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `container rm` and `run` report cleanup failures. If the runtime cannot clean up after a failed start, the bundle is kept for recovery.
 
 ### Fixed
+- Two simultaneous `run` requests with the same ID can no longer delete the running container's files. The second request now fails.
 - When a container cannot be created, the error now gives the reason. Before this, it only said that `tavikr init` had failed.
 - Containers now get the `/dev`, `/dev/pts`, `/dev/shm`, and `/sys` mounts listed in the default spec. Before this, the `mounts` list was ignored.
 - `tavik gc` stops without deleting anything if it cannot read the image list or any container's state.
 - `container ls` skips containers with unreadable state and logs a warning in the daemon.
 
 ### Security
+- `tavik exec` applies the container's user, capabilities, `noNewPrivileges`, seccomp filter, cgroup, environment, and working directory. Before this, commands ran with the daemon's privileges and environment.
+- `tavik exec` refuses to run if the container's process has exited or its PID was reused. Before this, the command could run on the host.
 - `tavikr` now enforces `root.readonly`. Before this, the setting was accepted but ignored, and the container got a writable root filesystem.
 - The daemon validates container IDs on every container command, rejecting path separators, `..`, whitespace, and control characters.
 - `tavikr` now applies the OCI `linux.maskedPaths` and `linux.readonlyPaths` settings, and `tavikr spec` writes the same default lists as runc. `/proc/kcore`, `/proc/keys` and similar files are hidden; `/proc/sys`, `/proc/sysrq-trigger`, `/proc/bus`, `/proc/fs` and `/proc/irq` are read-only. Before this, the container saw a fully writable `/proc`.

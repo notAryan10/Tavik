@@ -2413,11 +2413,31 @@ fn run_container_init_child(
     // 9. File descriptor sanitization: close all fds >= 5 (preserving stdin 0, stdout 1, stderr 2, fd 3 closed, EXEC_STATUS_FD 4)
     close_inherited_descriptors_above(5);
 
+    // 10-18. Drop privileges, apply the spec's restrictions, and execve the entrypoint.
+    fn fail(_code: i32, msg: &str) -> ! {
+        write_exec_error_and_exit(msg)
+    }
+    restrict_and_exec(spec, proc, setgroups_denied, fail)
+}
+
+/// Applies every restriction in `spec` to the calling process and replaces it with
+/// `proc`'s command. Shared by container init and `tavikr exec` so that the two cannot
+/// drift apart. Must run inside the container's namespaces. `fail` gets a shell-style
+/// exit code (127: command not found, 126: anything else) and a message.
+#[cfg(target_os = "linux")]
+fn restrict_and_exec(
+    spec: &Spec,
+    proc: &crate::spec::Process,
+    setgroups_denied: bool,
+    fail: fn(i32, &str) -> !,
+) -> ! {
+    use std::ffi::CString;
+
     // 10. Parse capability sets if configured
     let cap_sets = if let Some(caps) = &proc.capabilities {
         match caps.to_capability_sets() {
             Ok(sets) => Some(sets),
-            Err(e) => write_exec_error_and_exit(&format!("Failed to parse capability sets: {}", e)),
+            Err(e) => fail(126, &format!("Failed to parse capability sets: {}", e)),
         }
     } else {
         None
@@ -2428,7 +2448,7 @@ fn run_container_init_child(
     if let Some(sets) = &cap_sets {
         if let Some(bounding) = &sets.bounding {
             if let Err(e) = tavik_security::drop_bounding_set(bounding) {
-                write_exec_error_and_exit(&format!("Failed to drop bounding capabilities: {}", e));
+                fail(126, &format!("Failed to drop bounding capabilities: {}", e));
             }
         }
     }
@@ -2437,10 +2457,13 @@ fn run_container_init_child(
     if proc.user.uid > 0 {
         let keepcaps_res = unsafe { libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0) };
         if keepcaps_res != 0 {
-            write_exec_error_and_exit(&format!(
-                "Failed to set PR_SET_KEEPCAPS: {}",
-                std::io::Error::last_os_error()
-            ));
+            fail(
+                126,
+                &format!(
+                    "Failed to set PR_SET_KEEPCAPS: {}",
+                    std::io::Error::last_os_error()
+                ),
+            );
         }
     }
 
@@ -2455,7 +2478,7 @@ fn run_container_init_child(
         .collect();
     if setgroups_denied {
         if !gids.is_empty() {
-            write_exec_error_and_exit(
+            fail(126,
                 "Cannot set supplementary groups (additionalGids) when /proc/<pid>/setgroups is denied; install uidmap (newuidmap/newgidmap) and configure multi-range gidMappings",
             );
         }
@@ -2468,36 +2491,45 @@ fn run_container_init_child(
             }
         };
         if setgroups_res != 0 {
-            write_exec_error_and_exit(&format!(
-                "Failed to set supplementary groups: {}",
-                std::io::Error::last_os_error()
-            ));
+            fail(
+                126,
+                &format!(
+                    "Failed to set supplementary groups: {}",
+                    std::io::Error::last_os_error()
+                ),
+            );
         }
     }
 
     // Unconditionally establish primary GID and UID (never rely on inherited launcher credentials)
     let setgid_res = unsafe { libc::setgid(proc.user.gid as libc::gid_t) };
     if setgid_res != 0 {
-        write_exec_error_and_exit(&format!(
-            "Failed to setgid to {}: {}",
-            proc.user.gid,
-            std::io::Error::last_os_error()
-        ));
+        fail(
+            126,
+            &format!(
+                "Failed to setgid to {}: {}",
+                proc.user.gid,
+                std::io::Error::last_os_error()
+            ),
+        );
     }
 
     let setuid_res = unsafe { libc::setuid(proc.user.uid as libc::uid_t) };
     if setuid_res != 0 {
-        write_exec_error_and_exit(&format!(
-            "Failed to setuid to {}: {}",
-            proc.user.uid,
-            std::io::Error::last_os_error()
-        ));
+        fail(
+            126,
+            &format!(
+                "Failed to setuid to {}: {}",
+                proc.user.uid,
+                std::io::Error::last_os_error()
+            ),
+        );
     }
 
     // 13. Apply thread capabilities (permitted, effective, inheritable, ambient)
     if let Some(sets) = &cap_sets {
         if let Err(e) = tavik_security::apply_thread_capabilities(sets) {
-            write_exec_error_and_exit(&format!("Failed to apply thread capabilities: {}", e));
+            fail(126, &format!("Failed to apply thread capabilities: {}", e));
         }
     }
 
@@ -2510,31 +2542,34 @@ fn run_container_init_child(
     // 14. Security: PR_SET_NO_NEW_PRIVS barrier
     if proc.no_new_privileges {
         if let Err(e) = tavik_security::ensure_no_new_privs() {
-            write_exec_error_and_exit(&format!("Failed to set PR_SET_NO_NEW_PRIVS: {}", e));
+            fail(126, &format!("Failed to set PR_SET_NO_NEW_PRIVS: {}", e));
         }
     }
 
     // 15. Apply working directory under container credentials
     let c_cwd = match CString::new(proc.cwd.as_str()) {
         Ok(c) => c,
-        Err(e) => write_exec_error_and_exit(&format!("Invalid working directory path: {}", e)),
+        Err(e) => fail(126, &format!("Invalid working directory path: {}", e)),
     };
     if unsafe { libc::chdir(c_cwd.as_ptr()) } != 0 {
-        write_exec_error_and_exit(&format!(
-            "Failed to change working directory to '{}': {}",
-            proc.cwd,
-            std::io::Error::last_os_error()
-        ));
+        fail(
+            126,
+            &format!(
+                "Failed to change working directory to '{}': {}",
+                proc.cwd,
+                std::io::Error::last_os_error()
+            ),
+        );
     }
 
     // 16. Resolve executable command inside pivoted rootfs using container credentials BEFORE seccomp
     let raw_cmd = match proc.args.first() {
         Some(cmd) => cmd,
-        None => write_exec_error_and_exit("Spec missing process arguments"),
+        None => fail(126, "Spec missing process arguments"),
     };
 
     if raw_cmd.is_empty() {
-        write_exec_error_and_exit("Executable command in argv[0] cannot be empty");
+        fail(126, "Executable command in argv[0] cannot be empty");
     }
 
     let executable_c = if raw_cmd.contains('/') {
@@ -2545,28 +2580,34 @@ fn run_container_init_child(
         };
         let c_path = match CString::new(candidate.to_str().unwrap_or(raw_cmd.as_str())) {
             Ok(c) => c,
-            Err(e) => write_exec_error_and_exit(&format!("Command contains null byte: {}", e)),
+            Err(e) => fail(126, &format!("Command contains null byte: {}", e)),
         };
 
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::stat(c_path.as_ptr(), &mut st) } != 0 {
-            write_exec_error_and_exit(&format!(
-                "Executable '{}' not found: {}",
-                raw_cmd,
-                std::io::Error::last_os_error()
-            ));
+            fail(
+                127,
+                &format!(
+                    "Executable '{}' not found: {}",
+                    raw_cmd,
+                    std::io::Error::last_os_error()
+                ),
+            );
         }
 
         if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
-            write_exec_error_and_exit(&format!("Executable '{}' is a directory", raw_cmd));
+            fail(126, &format!("Executable '{}' is a directory", raw_cmd));
         }
 
         if unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } != 0 {
-            write_exec_error_and_exit(&format!(
-                "Executable '{}' is not executable: {}",
-                raw_cmd,
-                std::io::Error::last_os_error()
-            ));
+            fail(
+                126,
+                &format!(
+                    "Executable '{}' is not executable: {}",
+                    raw_cmd,
+                    std::io::Error::last_os_error()
+                ),
+            );
         }
 
         c_path
@@ -2618,10 +2659,13 @@ fn run_container_init_child(
 
         match found {
             Some(f) => f,
-            None => write_exec_error_and_exit(&format!(
-                "Executable '{}' not found in container PATH '{}'",
-                raw_cmd, container_path
-            )),
+            None => fail(
+                127,
+                &format!(
+                    "Executable '{}' not found in container PATH '{}'",
+                    raw_cmd, container_path
+                ),
+            ),
         }
     };
 
@@ -2629,7 +2673,7 @@ fn run_container_init_child(
     if let Some(linux) = &spec.linux {
         if let Some(seccomp_profile) = &linux.seccomp {
             if let Err(e) = tavik_security::apply_seccomp(seccomp_profile) {
-                write_exec_error_and_exit(&format!("Failed to apply seccomp filter: {}", e));
+                fail(126, &format!("Failed to apply seccomp filter: {}", e));
             }
         }
     }
@@ -2659,10 +2703,187 @@ fn run_container_init_child(
         );
     }
 
-    write_exec_error_and_exit(&format!(
-        "Failed to execve container entrypoint: {}",
-        std::io::Error::last_os_error()
-    ));
+    fail(
+        126,
+        &format!(
+            "Failed to execve container entrypoint: {}",
+            std::io::Error::last_os_error()
+        ),
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn exec_fail(code: i32, msg: &str) -> ! {
+    eprintln!("tavikr exec: {}", msg);
+    unsafe { libc::_exit(code) }
+}
+
+/// Builds the exec'd process from the container's own: same user, capabilities and
+/// `noNewPrivileges`, with the command replaced and env/cwd overridden.
+#[cfg(any(target_os = "linux", test))]
+fn exec_process(
+    base: &crate::spec::Process,
+    cwd: Option<&str>,
+    env_overrides: &[String],
+    command: &[String],
+) -> crate::spec::Process {
+    let mut proc = base.clone();
+    proc.args = command.to_vec();
+    if let Some(cwd) = cwd {
+        // `join` keeps an absolute `cwd` as is.
+        proc.cwd = Path::new(&proc.cwd)
+            .join(cwd)
+            .to_string_lossy()
+            .into_owned();
+    }
+    for pair in env_overrides {
+        let key = pair.split('=').next().unwrap_or(pair);
+        proc.env.retain(|e| e.split('=').next() != Some(key));
+        proc.env.push(pair.clone());
+    }
+    proc
+}
+
+/// Runs `command` inside a running container, under the same restrictions as its init
+/// process, and returns the exit code. Must be called from a single-threaded process.
+#[cfg(target_os = "linux")]
+pub fn run_exec(
+    executor: &crate::ContainerExecutor,
+    id: &str,
+    cwd: Option<&str>,
+    env_overrides: &[String],
+    command: &[String],
+) -> Result<i32> {
+    use crate::spec::LinuxNamespaceType as Ns;
+    use std::os::fd::AsRawFd;
+
+    let os_err = |what: String| {
+        TavikError::Execution(format!("{}: {}", what, std::io::Error::last_os_error()))
+    };
+
+    if command.is_empty() {
+        return Err(TavikError::Config("exec command cannot be empty".into()));
+    }
+    let (state, identity) = executor.running_init(id)?;
+    let spec = Spec::load_from_bundle(&state.bundle)?;
+    let base = spec
+        .process
+        .as_ref()
+        .ok_or_else(|| TavikError::Config("Spec missing process definition".into()))?;
+    let proc = exec_process(base, cwd, env_overrides, command);
+
+    // Init always gets its own pid and mnt namespaces; the rest depend on the spec.
+    let in_spec = |ty: Ns| {
+        spec.linux
+            .iter()
+            .flat_map(|l| &l.namespaces)
+            .any(|ns| ns.ns_type == ty)
+    };
+    // `user` must be joined first, to gain capabilities over the others, and `mnt` last.
+    let namespaces = [
+        (
+            "user",
+            libc::CLONE_NEWUSER,
+            crate::userns::has_user_namespace(&spec),
+        ),
+        ("ipc", libc::CLONE_NEWIPC, in_spec(Ns::Ipc)),
+        ("uts", libc::CLONE_NEWUTS, in_spec(Ns::Uts)),
+        ("net", libc::CLONE_NEWNET, in_spec(Ns::Network)),
+        ("pid", libc::CLONE_NEWPID, true),
+        ("mnt", libc::CLONE_NEWNS, true),
+    ];
+
+    // Fail closed: a namespace that is missing, or unexpectedly our own, means that the
+    // command would run (partly) on the host.
+    let mut ns_files = Vec::new();
+    for (name, flag, isolated) in namespaces {
+        let path = format!("/proc/{}/ns/{}", identity.pid, name);
+        let read_err = |e| TavikError::Execution(format!("Failed to open {}: {}", path, e));
+        let target = fs::read_link(&path).map_err(read_err)?;
+        let own = fs::read_link(format!("/proc/self/ns/{}", name)).map_err(read_err)?;
+        if target == own {
+            if isolated {
+                return Err(TavikError::Execution(format!(
+                    "Refusing to exec: container '{}' shares the host's {} namespace",
+                    id, name
+                )));
+            }
+            continue;
+        }
+        ns_files.push((name, flag, fs::File::open(&path).map_err(read_err)?));
+    }
+    let setgroups_path = format!("/proc/{}/setgroups", identity.pid);
+    let setgroups_denied = fs::read_to_string(&setgroups_path)
+        .map_err(|e| TavikError::Io(format!("Failed to read {}: {}", setgroups_path, e)))?
+        .trim()
+        == "deny";
+
+    // Init is still alive, so its PID was not reused while we opened the files above.
+    if !identity.is_alive()? {
+        return Err(TavikError::InvalidState(format!(
+            "Cannot exec in container '{}': it has exited",
+            id
+        )));
+    }
+
+    // ponytail: the helper joins the cgroup too, so that the child is inside from birth;
+    // each exec costs one extra pid. Use clone3(CLONE_INTO_CGROUP) if that matters.
+    let container_dir = executor.container_dir(id);
+    if container_dir.join("cgroup.owner").exists()
+        || state
+            .annotations
+            .get("io.tavik.cgroup.owned")
+            .is_some_and(|v| v == "true")
+    {
+        load_cgroup_manager_for_container(&container_dir)?.add_process(id, std::process::id())?;
+    }
+
+    // Keep container processes from tracing us or opening our fds and executable.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(os_err("Failed to clear PR_SET_DUMPABLE".into()));
+    }
+    for (name, flag, file) in ns_files {
+        if unsafe { libc::setns(file.as_raw_fd(), flag) } != 0 {
+            return Err(os_err(format!("Failed to join {} namespace", name)));
+        }
+    }
+
+    // A joined PID namespace only applies to children.
+    let child = unsafe { libc::fork() };
+    if child < 0 {
+        return Err(os_err("fork failed".into()));
+    }
+    if child == 0 {
+        // Rust ignores SIGPIPE, and ignored signals stay ignored across execve.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        close_inherited_descriptors_above(3);
+        restrict_and_exec(&spec, &proc, setgroups_denied, exec_fail);
+    }
+
+    let mut status: libc::c_int = 0;
+    while unsafe { libc::waitpid(child, &mut status, 0) } < 0 {
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return Err(os_err(format!("waitpid({}) failed", child)));
+        }
+    }
+    if libc::WIFSIGNALED(status) {
+        Ok(128 + libc::WTERMSIG(status))
+    } else {
+        Ok(libc::WEXITSTATUS(status))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn run_exec(
+    _executor: &crate::ContainerExecutor,
+    _id: &str,
+    _cwd: Option<&str>,
+    _env_overrides: &[String],
+    _command: &[String],
+) -> Result<i32> {
+    Err(TavikError::Unsupported(
+        "Container exec requires Linux namespaces (setns)".to_string(),
+    ))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2670,4 +2891,30 @@ pub fn run_init_trampoline(_state_dir: &Path, _id: &str) -> Result<()> {
     Err(TavikError::Unsupported(
         "Container init trampoline requires Linux".to_string(),
     ))
+}
+
+#[cfg(test)]
+mod exec_tests {
+    use super::exec_process;
+    use crate::Spec;
+
+    #[test]
+    fn exec_process_keeps_container_settings() {
+        let mut base = Spec::default_linux().process.unwrap();
+        base.user.uid = 1000;
+        base.cwd = "/app".to_string();
+        base.env = vec!["PATH=/opt/bin".into(), "A=1".into(), "AB=2".into()];
+        let cmd = ["ls".to_string()];
+
+        let p = exec_process(&base, None, &["A=x=y".to_string()], &cmd);
+        assert_eq!(p.args, cmd);
+        assert_eq!(p.cwd, "/app");
+        assert_eq!(p.env, ["PATH=/opt/bin", "AB=2", "A=x=y"]);
+        assert_eq!(p.user, base.user);
+        assert_eq!(p.capabilities, base.capabilities);
+        assert_eq!(p.no_new_privileges, base.no_new_privileges);
+
+        assert_eq!(exec_process(&base, Some("sub"), &[], &cmd).cwd, "/app/sub");
+        assert_eq!(exec_process(&base, Some("/tmp"), &[], &cmd).cwd, "/tmp");
+    }
 }
